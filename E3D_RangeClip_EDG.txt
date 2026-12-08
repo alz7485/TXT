@@ -1,0 +1,364 @@
+﻿AVEVA E3D MODEL - EDGによる2点指定・範囲表示・クリッピング
+解説付きPML全文 / 2026-12-08 / 実機確認前の実装案
+================================================================
+
+1. 目的・仕様
+----------------------------------------------------------------
+3Dビューで対角の2点をマウスで指定し、その2点を対角とする
+ワールド座標軸に平行な直方体を作成する。
+
+ (1) EDGの位置選択機能で2点を取得する。
+ (2) 中心座標およびE/N/U方向の全幅を計算する。
+ (3) 必要に応じて各方向に余裕を追加する。
+ (4) COLLECT ALL WITHINで範囲に重なる要素を取得する。
+ (5) 現在の表示をREM ALLし、範囲に重なる要素をADDする。
+ (6) 同一範囲で3Dビューをクリッピングする。
+ (7) 指定した文字列を名前に含む要素を検索し、最後にREMする。
+
+EXCLUSIVE WITHINは使用しない。完全に範囲内に収まる要素だけでなく、
+境界をまたぐ要素も対象とするためである。
+なお、E3Dの空間検索は要素の空間的な境界情報に基づくため、
+必ずしも実形状との厳密な交差判定を意味しない。
+
+本処理は表示を変更するものであり、モデル要素をDELETEしない。
+REM ALLにより現在のDraw Listは置き換わる。元の表示の自動復元はしない。
+
+2. ファイル構成
+----------------------------------------------------------------
+以下の2つのコードを、それぞれ別ファイルに保存する。
+この説明TXTをそのままマクロとして実行しないこと。
+
+  RangeClip.mac             : EDG起動マクロ
+  rangeclipaction.pmlfnc   : 2点選択後の処理関数
+
+PMLのコード部分は英数字のみにしている。
+実際のマクロファイルは環境で対応する文字コードで保存すること。
+
+3. RangeClip.mac（全文）
+================================================================
+-- Remove previous packet if present
+!!edgCntrl.remove('RangeClip')
+handle any
+endhandle
+
+-- Create a two-point pick packet
+!Packet = OBJECT EDGPACKET()
+!Packet.defineLine('pntPnt')
+!Packet.description = 'RangeClip'
+!Packet.remove = TRUE
+!Packet.action = '!!RangeClipAction(!this.return[1])'
+
+$P Pick two opposite corners of the clipping box.
+
+-- Start EDG (must be the last step)
+!!edgCntrl.add(!Packet)
+================================================================
+
+4. rangeclipaction.pmlfnc（全文）
+================================================================
+define function !!RangeClipAction(!PickedLine is LINE)
+
+    -- ========================================================
+    -- Settings: edit these values
+    -- ========================================================
+    -- Clearance on each side, not total extra width
+    !Margin = 0mm
+
+    -- Name fragments to remove after clipping
+    -- Examples only: replace with actual project name fragments
+    !Exclude = OBJECT ARRAY()
+    !Exclude.Append('BUILDING')
+    !Exclude.Append('STEEL')
+    !Exclude.Append('CABLE')
+    !Exclude.Append('HVAC')
+
+    -- ========================================================
+    -- Get two positions in world coordinates
+    -- ========================================================
+    !P1 = !PickedLine.StartPosition.WRT(WORLD)
+    !P2 = !PickedLine.EndPosition.WRT(WORLD)
+
+    -- ========================================================
+    -- Calculate box centre and full lengths
+    -- ========================================================
+    !Center = !P1.MidPoint(!P2)
+    !XL = ABS(!P2.East - !P1.East) + 2 * !Margin
+    !YL = ABS(!P2.North - !P1.North) + 2 * !Margin
+    !ZL = ABS(!P2.Up - !P1.Up) + 2 * !Margin
+
+    if (!Margin LT 0mm) then
+        $P Margin must not be negative.
+        return
+    endif
+
+    if (!XL LE 0mm OR !YL LE 0mm OR !ZL LE 0mm) then
+        $P Invalid box: pick two opposite 3D corners or set a margin.
+        return
+    endif
+
+    -- ========================================================
+    -- Construct a box and convert it to a volume
+    -- ========================================================
+    !Box = OBJECT GMFBOX()
+    !Box.Position = !Center
+    !Box.Orientation = OBJECT ORIENTATION('Y is N and Z is U')
+    !Box.XLength = !XL
+    !Box.YLength = !YL
+    !Box.ZLength = !ZL
+
+    !Vol = OBJECT VOLUME(!Box)
+    !From = !Vol.From
+    !To = !Vol.To
+
+    -- ========================================================
+    -- Collect overlapping elements
+    -- ========================================================
+    VAR !List COLLECT ALL WITHIN $!From TO $!To
+    !Count = !List.Size()
+    $P Collected elements: $!Count
+
+    if (!Count EQ 0) then
+        $P No elements found. Existing display is unchanged.
+        return
+    endif
+
+    -- ========================================================
+    -- Replace the current display
+    -- ========================================================
+    REM ALL
+    ADD ALL WITHIN $!From TO $!To
+
+    -- ========================================================
+    -- Apply clipping to the view
+    -- Environment-dependent view reference
+    -- ========================================================
+    !!GPHVIEWS.ClipboxElement(!!GPH3DDESIGN1.VIEW,!Vol)
+
+    -- ========================================================
+    -- Remove elements with matching name fragments
+    -- Scope the search to the same volume
+    -- ========================================================
+    do !Keyword values !Exclude
+        if (!Keyword NE '') then
+            !Pattern = '*' & !Keyword & '*'
+            VAR !RemList COLLECT ALL WITH (MATCHWILD(NAME,'$!Pattern')) WITHIN $!From TO $!To
+
+            do !Ref values !RemList
+                REM $!Ref
+                handle any
+                    $P Remove skipped: $!Ref
+                endhandle
+            enddo
+        endif
+    enddo
+
+    $P RangeClip completed.
+
+endfunction
+================================================================
+
+5. 導入・実行方法
+----------------------------------------------------------------
+(1) 3章のコードを RangeClip.mac に保存する。
+(2) 4章のコードを rangeclipaction.pmlfnc に保存する。
+(3) rangeclipaction.pmlfnc をPMLLIBの検索対象フォルダに配置する。
+    同名の既存関数がないことを確認する。
+(4) 必要に応じ、E3Dのコマンドラインで以下を実行する。
+
+    PML REHASH ALL
+
+(5) MODELの3Dビューを開き、必要な要素を表示しておく。
+    既存のクリッピングで選択が妨げられる場合は解除する。
+(6) RangeClip.macを実行する。パスの例：
+
+    $M /C:\PML\RangeClip.mac
+
+    実際の保存先に合わせて変更すること。
+(7) EDGの位置選択で1点目、2点目を順に選ぶ。
+(8) 2点目の確定後、コールバックにより処理が実行される。
+
+Esc等によるEDGの選択キャンセル時には、2点確定後の処理は実行されない
+想定である。実際のキャンセル動作は実機で確認すること。
+
+6. 各処理の解説
+----------------------------------------------------------------
+6-1. EDG
+    EDGPACKET()は画面ピックを管理するイベントパケットを作成する。
+    defineLine('pntPnt')は2つの位置ピックからLINEを生成する。
+    actionはピック完了後の呼び出し先を指定する。
+    !this.return[1]が返されたLINEオブジェクトである。
+    remove = TRUEは完了したパケットを取り除く指定。
+
+    EDGはマクロを途中で停止して再開する方式ではないため、
+    選択後の処理を別関数に記載している。
+    空白部分の画面座標だけでは3Dの奥行きを一意に決められない。
+    必要に応じてEDGの位置決定モード、スナップ、作業平面等を使う。
+    指定範囲は画面に平行な矩形ではなく、ワールド座標軸に平行な箱。
+
+6-2. 位置取得
+    StartPosition / EndPosition でLINEの両端を取得する。
+    WRT(WORLD)により同じワールド座標系に変換してから計算する。
+
+6-3. 中心座標と長さ
+    1点目を(E1,N1,U1)、2点目を(E2,N2,U2)、片側余裕をMとする。
+
+    中心E = (E1 + E2) / 2
+    中心N = (N1 + N2) / 2
+    中心U = (U1 + U2) / 2
+    X全幅 = ABS(E2 - E1) + 2 * M
+    Y全幅 = ABS(N2 - N1) + 2 * M
+    Z全幅 = ABS(U2 - U1) + 2 * M
+
+    MidPoint()で中心座標を計算する。
+    ABS()により2点の選択順序が逆でも正の長さを得られる。
+    中心から各面までの距離は各全幅の1/2である。
+
+    例： P1 = E1000 N2000 U3000
+         P2 = E5000 N6000 U7000
+         M  = 100mm
+
+    中心 = E3000 N4000 U5000
+    全幅 = X4200 Y4200 Z4200
+    各半幅 = 2100mm
+    範囲 = E900 N1900 U2900 ～ E5100 N6100 U7100
+
+    GMFBOXのXLength等には全幅を入れる。半幅ではない。
+    2点が同じ高さ等の場合、Marginが0なら箱の厚さがなくなるため
+    中止する。余裕を正にすれば厚さを持たせることができる。
+
+6-4. VOLUME
+    GMFBOXからVOLUMEを作成し、From/Toで対角座標を取り出す。
+    この2点をCOLLECT/ADD/除外検索に共用することにより、
+    余裕を変更した場合も検索範囲とクリッピング範囲を一致させる。
+
+6-5. COLLECT、ADD、REM ALL
+    COLLECTは要素参照の配列を作るだけで、画面には表示しない。
+    REM ALLで現在のDraw Listを消す。
+    ADD ALL WITHINで指定空間に重なる要素を表示する。
+    この構成では件数チェックのCOLLECTとADDで範囲検索を行う。
+    大規模MDBでは処理に時間がかかることがある。
+    現在の表示を維持したまま追加するならREM ALLを外す。
+
+6-6. クリッピング
+    ClipboxElementの引数にビューとVOLUMEを渡す。
+    範囲外へはみ出す要素は削除するのではなく、表示を切り取る。
+    !!GPH3DDESIGN1.VIEWは旧PDMS実装例に基づくビュー指定であり、
+    E3Dのバージョン・標準画面構成で変更が必要な場合がある。
+
+6-7. 名前の部分一致による除外
+    設定例のSTEELは実際の検索時に*STEEL*になる。
+    MATCHWILD(NAME,'*STEEL*')で名前にSTEELを含む要素を検索する。
+    各キーワードはOR条件相当（どれか1つでも一致すればREM）。
+    WITHINにより対象範囲内の要素だけを検索する。
+    空文字はスキップする。重複一致により同じ要素を再REMすることがある。
+    大文字・小文字はプロジェクトの命名に合わせること。
+    ワイルドカードや引用符を含む特殊なキーワードは想定していない。
+
+    REMは名前が一致した要素を表示から外す。要素の階層に注意。
+    通常のREMでは、プリミティブの親の重要要素まで表示から消える
+    場合がある。また上位要素をREMすれば配下も非表示になりうる。
+    プリミティブ単体の除外を意図する場合はREM ONLYを検討する。
+    安易な短いキーワードは意図しない要素まで非表示にするので注意。
+
+    名前がSITE/ZONEのような上位要素だけに付いている場合、範囲内
+    COLLECTでその上位要素が得られない可能性がある。
+    その場合は上位要素を別途検索する。例：
+
+    VAR !RemList COLLECT ALL ZONE WITH (MATCHWILD(NAME,'$!Pattern'))
+
+    この例はMDB全体のZONEを対象とするため、必要な場合に限ること。
+
+7. 設定変更例
+----------------------------------------------------------------
+片側100mm広げたい：
+    !Margin = 100mm
+
+非表示対象を追加したい：
+    !Exclude.Append('FOUNDATION')
+    !Exclude.Append('TEMP')
+
+除外しない場合：
+    !Exclude = OBJECT ARRAY()
+    の行は残し、!Exclude.Append(...)の行をすべて削除する。
+
+除外対象を特定種類に限定したい場合（ZONEの例）：
+    VAR !RemList COLLECT ALL ZONE WITH (MATCHWILD(NAME,'$!Pattern')) WITHIN $!From TO $!To
+
+※BUILDING等は仮の名前。実際の命名規則を確認してから設定すること。
+
+8. 初回の実機確認・不具合切り分け
+----------------------------------------------------------------
+いきなり全処理を実行せず、小規模なモデルで段階的に試すこと。
+
+ A. EDGの戻り値確認
+    最初はコールバック内を以下だけにして、2点を取得できるか確認する。
+
+    define function !!RangeClipAction(!PickedLine is LINE)
+        !P1 = !PickedLine.StartPosition.WRT(WORLD)
+        !P2 = !PickedLine.EndPosition.WRT(WORLD)
+        Q VAR !P1
+        Q VAR !P2
+    endfunction
+
+ B. 計算・空間検索確認
+    完成版のREM ALL以降を一時的にコメントアウトし、次を出力する。
+    Q VAR !Center
+    Q VAR !XL
+    Q VAR !YL
+    Q VAR !ZL
+    Q VAR !From
+    Q VAR !To
+    Q VAR !List
+    期待する範囲と要素が取得できるか確認する。
+
+ C. ADD/REM確認
+    現在のDraw Listを失ってもよいテストビューで実行する。
+    範囲外、範囲内、境界を横切る要素を用意する。
+    EXCLUSIVEを使用していないことを確認する。
+
+ D. クリッピング確認
+    ClipboxElementのエラーが発生する場合、ビュー参照やメソッドの
+    利用可否を確認する。ADD後に失敗すると表示は変更済みになる。
+    E3D標準クリッピングの実装や実際のビューオブジェクトを調べる。
+    現時点では環境固有の代替呼び出しを断定できない。
+
+ E. 部分一致REM確認
+    最初は1つのキーワードで試す。REM前にQ VAR !RemListを入れ、
+    対象の名前と種類を調べると意図しない除外を防ぎやすい。
+    除外対象以外の要素が消えていないことを確認する。
+
+ F. その他の確認
+    ・2点の選択順序を逆にして同じ範囲になるか。
+    ・同じ高さの2点で中止、または余裕設定により箱が作れるか。
+    ・途中でキャンセルした際、表示が変わらないか。
+    ・0件の場合は既存の表示が維持されるか。
+    ・再起動時にEDGパケットが重複しないか。
+
+9. 参照資料と確認状況
+----------------------------------------------------------------
+[公式] EDGPACKET Published Interface（defineLine、pntPnt）
+https://help.aveva.com/AVEVA_E3D_Design/2.1/SCRM/SCRM4.4.25.html
+[公式] EDG Examples（action、非同期動作）
+https://help.aveva.com/AVEVA_E3D_Design/2.1/SCRM/SCRM4.4.26.html
+[公式] LINE Object（StartPosition、EndPosition）
+https://help.aveva.com/AVEVA_E3D_Design/2.1/SCRM/SCRM3.3.45.html
+[公式] POSITION Object（座標、WRT、MidPoint）
+https://help.aveva.com/AVEVA_E3D_Design/3.2/SCRM/SCRM3.3.65.html
+[公式] Collections（WITHIN、EXCLUSIVE、条件順序）
+https://help.aveva.com/AVEVA_Everything3D/2.1/DBRM/DBRM11.html
+[公式] Logical Functions（MATCHWILD）
+https://help.aveva.com/AVEVA_E3D_Design/2.1/SCRM/SCRM6.5.07.html
+[公式] Removing Elements from the Display（REM、REM ONLY）
+https://help.aveva.com/AVEVA_Everything3D/1.1/DRMPGC/DRMPGC15.05.04.html
+[参考実装・非公式] AM, PDMS CLIPPING（GMFBOX、VOLUME、ビュー）
+https://agape93.tistory.com/14
+[参考実装・非公式] Methods for GPHVIEWS object
+https://pdmsmacro.wordpress.com/2013/04/11/methods-for-gphviews-object/
+
+確認状況：個別のEDG、LINE、POSITION、COLLECT、MATCHWILD、REMの
+基本仕様は公式資料で確認した。GMFBOXとClipboxElementの組合せは
+旧PDMSの実装例を参考にした。統合マクロ、ADDの対角座標展開、
+WRT(WORLD)の環境依存性、単位付き演算およびビュー参照は実機未検証。
+E3Dのインストール環境がないため、動作保証はできない。
+
+以上
