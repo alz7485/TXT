@@ -97,7 +97,7 @@ def analyze(data):
         if out:
             r = alias(reqs,sid,'R'); dt = max(0,t-(t0 or 0))
             rows.append(f'{dt/1000:8.3f}s  {r}  '+ ' '.join(x for x in out if x))
-    lines=['Edge NetLog 匿名化概要 v0.2','※全タブの候補を時系列表示。Rは通信元IDの別名で、同一タブとは限りません。',f'全イベント: {len(events)} / 抽出: {len(rows)} / ホスト別名: {len(hosts)}','集計: '+ ' / '.join(f'{k}={v}' for k,v in sorted(counts.items())),'','--- 時系列 ---']
+    lines=['Edge NetLog 匿名化概要 v0.3','※全タブの候補を時系列表示。Rは通信元IDの別名で、同一タブとは限りません。',f'全イベント: {len(events)} / 抽出: {len(rows)} / ホスト別名: {len(hosts)}','集計: '+ ' / '.join(f'{k}={v}' for k,v in sorted(counts.items())),'','--- 時系列 ---']
     lines.extend(rows or ['該当イベントなし。ログ形式または記録範囲を確認してください。'])
     lines.extend(['', '--- 診断 ---', f'イベント種類: {len(inventory)} / 種類不明: {unknown_types}', 'PDF応答: '+str(counts['PDF']), '転送: '+str(counts['転送']), 'キャッシュ関連: '+str(sum(v for k,v in inventory.items() if k.startswith('HTTP_CACHE_'))), '', '--- 通信元の種類（件数） ---'])
     lines.extend(f'{k}: {v}' for k,v in source_inventory.most_common())
@@ -106,11 +106,75 @@ def analyze(data):
     lines.extend(f'{k}: {v}' for k,v in inventory.most_common())
     return '\n'.join(lines)
 
+
+def diagnose(data):
+    constants = data.get('constants', {})
+    types = {str(v): k for k,v in constants.get('logEventTypes', {}).items()}
+    sources = {str(v): k for k,v in constants.get('logSourceType', {}).items()}
+    events = data.get('events', [])
+    request_ids, starts, http_urls, pdf_urls, hosts = set(), set(), set(), set(), set()
+    event_counts, status_counts, mime_counts, key_counts = Counter(), Counter(), Counter(), Counter()
+    times = []
+    def inspect_url(value):
+        if not isinstance(value, str): return
+        try:
+            u = urlsplit(value)
+            if u.scheme in ('http','https') and u.hostname:
+                http_urls.add(value); hosts.add(u.hostname)
+                if u.path.lower().endswith('.pdf'): pdf_urls.add(value)
+        except ValueError: pass
+    def status(v):
+        if isinstance(v, (int,str)) and re.fullmatch(r'[1-5][0-9]{2}', str(v)):
+            status_counts[str(v)] += 1
+    def mime(v):
+        if not isinstance(v,str): return
+        v = v.split(';')[0].strip().lower()
+        mime_counts[{'application/pdf':'PDF','text/html':'HTML','application/octet-stream':'バイナリ','application/json':'JSON'}.get(v,'その他')] += 1
+    def scan(obj, depth=0):
+        if depth > 12: return
+        if isinstance(obj,dict):
+            for k,v in obj.items():
+                kl = str(k).lower().replace('_','-')
+                if kl in ('url','new-url','redirect-url','location','original-url'): inspect_url(v)
+                elif kl in ('status-code','response-code','http-status-code',':status'): status(v)
+                elif kl in ('content-type','mime-type'): mime(v)
+                if isinstance(v,(dict,list)): scan(v,depth+1)
+                elif kl in ('headers','response-headers') and isinstance(v,str): scan(v.splitlines(),depth+1)
+        elif isinstance(obj,list):
+            for item in obj:
+                if isinstance(item,str):
+                    a=re.match(r'(?i)^(?:HTTP/\S+\s+|:status\s*:\s*)([1-5][0-9]{2})(?:\s|$)',item)
+                    if a: status(a.group(1))
+                    a=re.match(r'(?i)^content-type\s*:\s*(.*)',item)
+                    if a: mime(a.group(1))
+                    a=re.match(r'(?i)^location\s*:\s*(.*)',item)
+                    if a: inspect_url(a.group(1).strip())
+                elif isinstance(item,(dict,list)): scan(item,depth+1)
+    for e in events:
+        if not isinstance(e,dict): continue
+        try: times.append(int(e['time']))
+        except (KeyError,ValueError,TypeError): pass
+        typ=types.get(str(e.get('type')),e.get('type'))
+        if not isinstance(typ,str): continue
+        src=e.get('source') or {}; params=e.get('params') or {}
+        if not isinstance(src,dict) or not isinstance(params,dict): continue
+        st=sources.get(str(src.get('type')),src.get('type'))
+        sid=(src.get('type'),src.get('id'))
+        if st=='URL_REQUEST': request_ids.add(sid)
+        if typ=='URL_REQUEST_START_JOB': starts.add(sid)
+        if typ.startswith(('URL_REQUEST','HTTP_CACHE','HTTP_TRANSACTION','HTTP2_SESSION','QUIC','NETWORK_DELEGATE')):
+            if re.fullmatch(r'[A-Z][A-Z0-9_]{0,100}',typ): event_counts[typ]+=1
+        scan(params)
+    duration=(max(times)-min(times))/1000 if times else 0
+    lines=['','--- 追加診断（全イベントのパラメータ横断） ---',f'記録時間: {duration:.1f} 秒',f'URL_REQUEST通信元数: {len(request_ids)}',f'開始JOB通信元数: {len(starts)}',f'HTTP(S) URL種類数: {len(http_urls)}',f'ホスト種類数: {len(hosts)}',f'PDF拡張子URL種類数: {len(pdf_urls)}',f'PDF形式検出回数: {mime_counts["PDF"]}', '全形式検出: '+(' / '.join(f'{k}={v}' for k,v in sorted(mime_counts.items())) or 'なし'), '全HTTP状態検出: '+(' / '.join(f'{k}={v}' for k,v in sorted(status_counts.items())) or 'なし'),'※検出回数は重複を含み、ダウンロード件数とは異なります。PDF拡張子のないURLもあります。','','--- 関連イベント件数 ---']
+    lines.extend(f'{k}: {v}' for k,v in event_counts.most_common())
+    return '\n'.join(lines)
+
 def main():
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
     from tkinter.scrolledtext import ScrolledText
-    root=tk.Tk(); root.title('NetLog Inspector v0.2'); root.geometry('850x560')
+    root=tk.Tk(); root.title('NetLog Inspector v0.3'); root.geometry('850x560')
     bar=ttk.Frame(root,padding=8); bar.pack(fill='x')
     result=ScrolledText(root,wrap='none',font=('Consolas',10)); result.pack(fill='both',expand=True,padx=8,pady=(0,8))
     status=tk.StringVar(value='ログを選択してください。通信・外部送信は行いません。')
@@ -119,7 +183,8 @@ def main():
         p=filedialog.askopenfilename(filetypes=[('NetLog JSON','*.json'),('All files','*.*')]);
         if not p: return
         try:
-            with open(p,encoding='utf-8-sig') as f: summary=analyze(json.load(f))
+            with open(p,encoding='utf-8-sig') as f: data=json.load(f)
+            summary=analyze(data)+diagnose(data)
         except Exception as e:
             messagebox.showerror('解析失敗','JSON形式またはファイルの読み込みを確認してください。詳細種別: '+type(e).__name__); return
         result.delete('1.0','end'); result.insert('1.0',summary); status.set('解析完了。共有前に内容と社内規則を確認してください。')
