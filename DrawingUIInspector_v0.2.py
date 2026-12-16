@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Drawing UI Inspector 0.1 — Windows, Python 3.11+, standard library only.
+"""Drawing UI Inspector 0.2 — Windows, Python 3.11+, standard library only.
 Read-only local observation. No URLs, file paths, raw UI labels or screen capture in output.
 """
 import sys, os, time, json, threading, queue, subprocess, hashlib, secrets, re
 from collections import Counter
-VERSION = '0.1'
+VERSION = '0.2'
 TYPES = {50000:'Button',50005:'Hyperlink',50018:'Tab',50019:'TabItem',50021:'ToolBar',50025:'Custom',50030:'Document',50032:'Window',50033:'Pane',50035:'SplitButton',50011:'MenuItem',50004:'Edit'}
 SCAN_TYPES = (50019,50030,50021,50000,50035,50011)
 
@@ -15,6 +15,36 @@ def label_kind(s):
     if s in ('印刷','print','印刷する'): return 'PRINT'
     if s in ('キャンセル','cancel'): return 'CANCEL'
     return 'OTHER'
+
+
+def process_kind(name):
+    if name == 'msedge.exe': return 'EDGE'
+    if name == 'iexplore.exe': return 'IE'
+    if name in ('acrord32.exe','acrobat.exe','acrocef.exe','rdrcef.exe'): return 'PDF'
+    if name in ('wfica32.exe','wfica64.exe','wfcrun32.exe','cdviewer.exe','receiver.exe','selfservice.exe','ctxgfx.exe'): return 'CITRIX'
+    if name in ('mstsc.exe','msrdc.exe'): return 'REMOTE'
+    if name == 'unknown': return 'UNKNOWN'
+    return 'OTHER'
+
+def class_kind(name):
+    n=name.casefold()
+    if n.startswith('chrome_widgetwin_'): return 'CHROME_WIDGET'
+    if n in ('ieframe','tabwindowclass','internet explorer_server'): return 'IE_CLASS'
+    if n == '#32770': return 'DIALOG_CLASS'
+    if n.startswith(('acro','avpageview')): return 'PDF_CLASS'
+    if n.startswith(('ica','citrix','wfcrun','wfica')): return 'CITRIX_CLASS'
+    return 'OTHER_CLASS'
+
+def candidate_kind(proc, cls, label, edge_title=False, related=False):
+    if label == 'SAVE_AS': return 'SAVE_DIALOG'
+    if cls == 'DIALOG_CLASS' and (proc in ('EDGE','IE','PDF') or related): return 'DIALOG'
+    if proc == 'EDGE': return 'EDGE'
+    if proc == 'IE' or cls == 'IE_CLASS': return 'IE_CANDIDATE'
+    if proc == 'PDF' or cls == 'PDF_CLASS': return 'PDF_CANDIDATE'
+    if edge_title and cls == 'CHROME_WIDGET': return 'EDGE_CANDIDATE'
+    if proc == 'CITRIX' or cls == 'CITRIX_CLASS' or proc == 'REMOTE': return 'REMOTE_CANDIDATE'
+    if cls == 'CHROME_WIDGET' and proc == 'UNKNOWN': return 'BROWSER_CANDIDATE'
+    return None
 
 class Anon:
     def __init__(self): self.key=secrets.token_bytes(32)
@@ -38,6 +68,8 @@ class WinProbe:
         bind(self.u,'GetClassNameW',c.c_int,w.HWND,w.LPWSTR,c.c_int)
         bind(self.u,'GetWindowTextW',c.c_int,w.HWND,w.LPWSTR,c.c_int)
         bind(self.u,'GetCursorPos',w.BOOL,c.POINTER(w.POINT))
+        bind(self.u,'WindowFromPoint',w.HWND,w.POINT)
+        bind(self.u,'GetAncestor',w.HWND,w.HWND,w.UINT)
         bind(self.k,'OpenProcess',w.HANDLE,w.DWORD,w.BOOL,w.DWORD)
         bind(self.k,'QueryFullProcessImageNameW',w.BOOL,w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD))
         bind(self.k,'CloseHandle',w.BOOL,w.HANDLE)
@@ -107,6 +139,10 @@ class WinProbe:
         self.proc_cache[pid]=n; return n
     def winstr(self,h,method):
         b=self.c.create_unicode_buffer(512); getattr(self.u,method)(h,b,len(b)); return b.value
+    def metadata(self,h):
+        if not h: return {'process':'UNKNOWN','class':'OTHER_CLASS'}
+        pid=self.w.DWORD(); self.u.GetWindowThreadProcessId(h,self.c.byref(pid))
+        return {'process':process_kind(self.proc(pid.value)), 'class':class_kind(self.winstr(h,'GetClassNameW'))}
     def windows(self):
         rows=[]
         @self.cb
@@ -116,10 +152,18 @@ class WinProbe:
             rows.append((h,pid.value,self.winstr(h,'GetClassNameW'),self.u.GetWindow(h,4)))
             return True
         self.proc_cache.clear(); self.u.EnumWindows(cb,0)
-        edge=[r for r in rows if r[2]=='Chrome_WidgetWin_1' and self.proc(r[1])=='msedge.exe']
-        owners={r[0] for r in edge}; pids={r[1] for r in edge}
-        dialogs=[r for r in rows if r[2]=='#32770' and (r[1] in pids or r[3] in owners or self.proc(r[1]) in ('iexplore.exe','acrord32.exe','acrobat.exe','msedge.exe'))]
-        return edge,dialogs
+        owners={r[0] for r in rows if process_kind(self.proc(r[1])) in ('EDGE','IE','PDF')}
+        selected=[]; counts=Counter(); fg=self.u.GetForegroundWindow()
+        for h,pid,cl,owner in rows:
+            if pid==os.getpid(): continue
+            proc=process_kind(self.proc(pid)); cls=class_kind(cl); raw=self.winstr(h,'GetWindowTextW')
+            counts[proc]+=1
+            kind=candidate_kind(proc,cls,label_kind(raw),'microsoft edge' in raw.casefold(),owner in owners)
+            if kind: selected.append((h,kind,proc,cls))
+        # Prioritize the active window and any Save As dialogs; cap UIA work.
+        selected.sort(key=lambda r:(r[0]!=fg,r[1]!='SAVE_DIALOG'))
+        inventory={'visible':sum(counts.values()),'categories':dict(sorted(counts.items())), 'foreground':self.metadata(fg), 'candidates':len(selected),'scan_limit':max(0,len(selected)-12)}
+        return selected[:12],inventory
     def element(self,e,typ,detail=False):
         name=self.string(e,23); kind=label_kind(name); rt=self.runtime(e)
         data={'id':self.anon.token(rt if rt is not None else (typ,name,self.string(e,29))), 'type':TYPES.get(typ,'Other'), 'name_id':self.anon.token(name), 'kind':kind,'enabled':self.number(e,28),'offscreen':self.number(e,38)}
@@ -154,19 +198,22 @@ class WinProbe:
         finally: self.release(root)
         return result,limits
     def snapshot(self):
-        edge,dialogs=self.windows(); fg=self.u.GetForegroundWindow(); result=[]
-        for h,pid,cl,owner in edge+dialogs:
-            dialog=cl=='#32770'; minimized=bool(self.u.IsIconic(h)); raw=self.winstr(h,'GetWindowTextW')
-            elements,limits=self.scan(h)
-            result.append({'window':self.anon.token(h),'kind':('SAVE_DIALOG' if label_kind(raw)=='SAVE_AS' else 'DIALOG') if dialog else 'EDGE','title_id':self.anon.token(raw),'minimized':minimized,'foreground':h==fg,'elements':elements,'limits':limits})
-        return result
+        candidates,inventory=self.windows(); fg=self.u.GetForegroundWindow(); result=[]
+        for h,kind,proc,cls in candidates:
+            minimized=bool(self.u.IsIconic(h)); raw=self.winstr(h,'GetWindowTextW')
+            # Remote client is only an environment clue, not a local browser.
+            elements,limits=([],['REMOTE_SURFACE']) if kind=='REMOTE_CANDIDATE' else self.scan(h)
+            result.append({'window':self.anon.token(h),'kind':kind,'process':proc,'class':cls,'title_id':self.anon.token(raw),'minimized':minimized,'foreground':h==fg,'elements':elements,'limits':limits})
+        return result,inventory
     def point(self):
+        self.proc_cache.clear()
         pt=self.w.POINT(); self.u.GetCursorPos(self.c.byref(pt))
+        hwnd=self.u.WindowFromPoint(pt); root=self.u.GetAncestor(hwnd,2) if hwnd else None
+        meta={'hit':self.metadata(hwnd),'root':self.metadata(root or hwnd)}
         e=self.out(self.auto,7,(self.w.POINT,),(pt,))
-        if not e: return {'error':'NO_ELEMENT'}
+        if not e: return {**meta,'error':'NO_ELEMENT'}
         try:
-            # Only metadata, no raw text, even outside Edge.
-            return self.element(e,self.number(e,21),True)
+            return {**meta,**self.element(e,self.number(e,21),True)}
         finally: self.release(e)
 
 def worker():
@@ -177,16 +224,23 @@ def worker():
         try:
             cmd=line.strip()
             if cmd=='point': send({'point':p.point()})
-            elif cmd=='scan': send({'snapshot':p.snapshot()})
+            elif cmd=='native':
+                _,inventory=p.windows(); send({'native':inventory})
+            elif cmd=='scan':
+                rows,inventory=p.snapshot(); send({'snapshot':rows,'inventory':inventory})
             elif cmd=='quit': break
         except Exception as e: send({'error':type(e).__name__})
 
-def format_snapshot(rows):
+def format_snapshot(rows,inventory=None):
     lines=[]
+    if inventory is not None:
+        lines.append('WINDOWS visible='+str(inventory['visible'])+' candidates='+str(inventory['candidates'])+' limit='+str(inventory['scan_limit'])+' '+ ' '.join(k+'='+str(v) for k,v in inventory['categories'].items()))
+        lines.append('FOREGROUND '+inventory['foreground']['process']+' '+inventory['foreground']['class'])
+    if not rows: lines.append('EDGE/DIALOG not found')
     for w in rows:
         es=w['elements']; state='MIN' if w['minimized'] else ('FRONT' if w['foreground'] else 'BACK')
         counts=Counter(e['type'] for e in es); tabs=[e for e in es if e['type']=='TabItem']; saves=[e for e in es if e['kind'] in ('SAVE','SAVE_AS')]
-        lines.append(f"{w['kind']} W{w['window']} {state} title={w['title_id']} tabs={len(tabs)} docs={counts['Document']} toolbar={counts['ToolBar']} save={len(saves)}")
+        lines.append(f"{w['kind']} W{w['window']} {state} {w.get('process','?')}/{w.get('class','?')} title={w['title_id']} tabs={len(tabs)} docs={counts['Document']} toolbar={counts['ToolBar']} save={len(saves)}")
         for e in tabs: lines.append(f"  TAB T{e['id']} name={e['name_id']} selected={e.get('selected')} off={e['offscreen']}")
         for e in saves: lines.append(f"  {e['kind']} {e['type']} enabled={e['enabled']} off={e['offscreen']} invoke={int(e.get('invoke',False))} legacy={int(e.get('legacy',False))}")
         if w['limits']: lines.append('  incomplete: '+','.join(w['limits']))
@@ -196,7 +250,7 @@ def gui():
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
     root=tk.Tk(); root.title('Drawing UI Inspector v'+VERSION); root.geometry('800x560'); root.minsize(640,400)
-    state={'proc':None,'q':None,'running':False,'pending':None,'start':0,'last':None,'next':0,'points':0,'scans':0,'changes':0,'timeouts':0,'point_due':None,'worker_gen':0}
+    state={'proc':None,'q':None,'running':False,'pending':None,'start':0,'last':None,'next':0,'points':0,'scans':0,'changes':0,'timeouts':0,'point_due':None,'worker_gen':0,'native_due':False}
     logs=[]; status=tk.StringVar(value='停止中'); interval=tk.StringVar(value='0.8')
     bar=ttk.Frame(root,padding=8); bar.pack(fill='x')
     body=ttk.Frame(root,padding=(8,0,8,8)); body.pack(fill='both',expand=True)
@@ -231,7 +285,7 @@ def gui():
         try: val=float(interval.get()); assert .3<=val<=5
         except Exception: messagebox.showerror('設定','間隔は0.3〜5秒'); return
         logs.clear(); text.configure(state='normal'); text.delete('1.0','end'); text.configure(state='disabled')
-        state.update(running=True,start=time.monotonic(),last=None,scans=0,changes=0,timeouts=0,points=0,point_due=None,worker_gen=0,next=0,interval=val)
+        state.update(running=True,start=time.monotonic(),last=None,scans=0,changes=0,timeouts=0,points=0,point_due=None,worker_gen=0,next=0,interval=val,native_due=True)
         log('START v'+VERSION+' / read-only / anonymized / interval='+str(val)); status.set('監視開始中')
         try: spawn()
         except Exception as e: log('START_ERROR '+type(e).__name__); stop()
@@ -242,6 +296,8 @@ def gui():
         if state['running']: log('MARK '+tag)
     def point():
         if state['running']: state['point_due']=time.monotonic()+3; log('POINT scheduled +3s'); status.set('3秒以内にカーソルを対象へ')
+    def native():
+        if state['running']: state['native_due']=True; log('NATIVE scheduled')
     def copy(): root.clipboard_clear(); root.clipboard_append(''.join(logs)); status.set('匿名ログをコピーしました')
     def save():
         path=filedialog.asksaveasfilename(defaultextension='.txt',filetypes=[('Text','*.txt')],initialfile='DrawingUIInspector_log.txt')
@@ -261,9 +317,11 @@ def gui():
                         state['pending']=None
                         if 'ready' in d: log('UIA_READY'); status.set('監視中')
                         elif 'snapshot' in d:
-                            state['scans']+=1; s=format_snapshot(d['snapshot'])
+                            state['scans']+=1; s=format_snapshot(d['snapshot'],d.get('inventory'))
                             if s!=state['last']: log('CHANGE\n'+s); state['last']=s; state['changes']+=1
                             state['next']=now+state['interval']; status.set('監視中 / '+str(state['scans'])+'回')
+                        elif 'native' in d:
+                            inv=d['native']; log('NATIVE '+json.dumps(inv,ensure_ascii=True,sort_keys=True)); status.set('ウィンドウ検出完了')
                         elif 'point' in d:
                             state['points']+=1; e=d['point']; log('POINT '+json.dumps(e,ensure_ascii=True)); status.set('カーソル直下取得完了')
                         else:
@@ -275,6 +333,7 @@ def gui():
                 if state['running'] and not state['pending'] and state['proc']:
                     due=state['point_due']; cmd=None
                     if due is not None and now>=due: cmd='point'; state['point_due']=None
+                    elif due is None and state['native_due']: cmd='native'; state['native_due']=False
                     elif due is None and now>=state['next']: cmd='scan'
                     if cmd:
                         state['proc'].stdin.write(cmd+'\n'); state['proc'].stdin.flush(); state['pending']=(cmd,now)
@@ -283,6 +342,7 @@ def gui():
     for title,fn in [('監視開始',start),('停止',stop),('元リンク操作',lambda:mark('LINK')),('PDF表示済',lambda:mark('PDF_VISIBLE')),('保存ダイアログ',lambda:mark('SAVE_DIALOG')),('3秒後に要素取得',point)]: ttk.Button(bar,text=title,command=fn).pack(side='left',padx=2)
     b2=ttk.Frame(root,padding=(8,0,8,6)); b2.pack(fill='x',before=body)
     ttk.Label(b2,text='監視間隔(秒)').pack(side='left'); ttk.Entry(b2,width=5,textvariable=interval).pack(side='left',padx=4)
+    ttk.Button(b2,text='ウィンドウ検出',command=native).pack(side='left',padx=4)
     ttk.Button(b2,text='ログコピー',command=copy).pack(side='left',padx=4); ttk.Button(b2,text='TXT保存',command=save).pack(side='left'); ttk.Label(b2,textvariable=status).pack(side='right')
     ttk.Label(root,text='監視のみ。URL・図番・ファイル名は出力しません。MIN=最小化 / BACK=背面 / FRONT=前面',padding=6).pack(side='bottom',fill='x')
     def close(): stop(); root.destroy()
