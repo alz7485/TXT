@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Drawing UI Inspector 0.2 — Windows, Python 3.11+, standard library only.
+"""Drawing UI Inspector 0.3 — Windows, Python 3.11+, standard library only.
 Read-only local observation. No URLs, file paths, raw UI labels or screen capture in output.
 """
 import sys, os, time, json, threading, queue, subprocess, hashlib, secrets, re
 from collections import Counter
-VERSION = '0.2'
-TYPES = {50000:'Button',50005:'Hyperlink',50018:'Tab',50019:'TabItem',50021:'ToolBar',50025:'Custom',50030:'Document',50032:'Window',50033:'Pane',50035:'SplitButton',50011:'MenuItem',50004:'Edit'}
-SCAN_TYPES = (50019,50030,50021,50000,50035,50011)
+VERSION = '0.3'
+TYPES = {50000:'Button',50005:'Hyperlink',50018:'Tab',50019:'TabItem',50021:'ToolBar',50025:'Custom',50030:'Document',50032:'Window',50033:'Pane',50035:'HeaderItem',50011:'MenuItem',50004:'Edit'}
+SCAN_TYPES = (50019,50030,50021,50000,50031,50011)
+TYPES.update({50001:'Calendar',50002:'CheckBox',50003:'ComboBox',50006:'Image',50007:'ListItem',50008:'List',50009:'Menu',50010:'MenuBar',50012:'ProgressBar',50013:'RadioButton',50014:'ScrollBar',50015:'Slider',50016:'Spinner',50017:'StatusBar',50020:'Text',50022:'ToolTip',50023:'Tree',50024:'TreeItem',50026:'Group',50027:'Thumb',50028:'DataGrid',50029:'DataItem',50031:'SplitButton',50034:'Header',50036:'Table',50037:'TitleBar',50038:'Separator'})
 
 def label_kind(s):
     s = s.strip().casefold().replace('&','')
@@ -56,12 +57,15 @@ class WinProbe:
         import ctypes as c
         from ctypes import wintypes as w
         import uuid
-        self.c,self.w=c,w; self.anon=Anon(); self.p=c.c_void_p; self.i=c.c_int32
+        self.c,self.w=c,w; self.uuid=uuid; self.anon=Anon(); self.p=c.c_void_p; self.i=c.c_int32
         self.u=c.WinDLL('user32'); self.k=c.WinDLL('kernel32'); self.o=c.OleDLL('ole32'); self.a=c.WinDLL('oleaut32')
         self.cb=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
         def bind(d,n,r,*a):
             f=getattr(d,n); f.restype=r; f.argtypes=list(a); return f
         bind(self.u,'EnumWindows',w.BOOL,self.cb,w.LPARAM)
+        bind(self.u,'EnumChildWindows',w.BOOL,w.HWND,self.cb,w.LPARAM)
+        bind(self.u,'IsWindow',w.BOOL,w.HWND)
+        bind(self.k,'ProcessIdToSessionId',w.BOOL,w.DWORD,c.POINTER(w.DWORD))
         bind(self.u,'IsWindowVisible',w.BOOL,w.HWND); bind(self.u,'IsIconic',w.BOOL,w.HWND)
         bind(self.u,'GetForegroundWindow',w.HWND); bind(self.u,'GetWindow',w.HWND,w.HWND,w.UINT)
         bind(self.u,'GetWindowThreadProcessId',w.DWORD,w.HWND,c.POINTER(w.DWORD))
@@ -77,6 +81,8 @@ class WinProbe:
         bind(self.a,'SafeArrayDestroy',self.i,self.p)
         for n in ('SafeArrayGetLBound','SafeArrayGetUBound'): bind(self.a,n,self.i,self.p,w.UINT,c.POINTER(c.c_long))
         bind(self.a,'SafeArrayGetElement',self.i,self.p,c.POINTER(c.c_long),self.p)
+        bind(self.o,'CoInitializeEx',self.i,self.p,w.DWORD)
+        bind(self.o,'CoCreateInstance',self.i,self.p,self.p,w.DWORD,self.p,c.POINTER(self.p))
         self.o.CoInitializeEx(None,0)
         cls=(c.c_ubyte*16).from_buffer_copy(uuid.UUID('ff48dba4-60ef-4201-aa87-54103eef594e').bytes_le)
         iid=(c.c_ubyte*16).from_buffer_copy(uuid.UUID('30cbe57d-d9d0-452a-ab13-7ac5ac4825ee').bytes_le)
@@ -93,6 +99,11 @@ class WinProbe:
             self.conditions[typ]=self.out(self.auto,23,(self.i,Variant),(30003,v))
             if not self.conditions[typ]: raise RuntimeError('UIA_CONDITION')
         self.proc_cache={}
+        self.target=None
+        self.known_related=set()
+        self.baseline=set()
+        self.walker=self.out(self.auto,16)
+        if not self.walker: raise RuntimeError('UIA_WALKER')
     def call(self,obj,index,types,args,restype=None):
         c=self.c; p=self.p
         if not obj: raise RuntimeError('NULL')
@@ -143,6 +154,68 @@ class WinProbe:
         if not h: return {'process':'UNKNOWN','class':'OTHER_CLASS'}
         pid=self.w.DWORD(); self.u.GetWindowThreadProcessId(h,self.c.byref(pid))
         return {'process':process_kind(self.proc(pid.value)), 'class':class_kind(self.winstr(h,'GetClassNameW'))}
+    def pid(self,h):
+        p=self.w.DWORD(); self.u.GetWindowThreadProcessId(h,self.c.byref(p)); return p.value
+    def session(self,pid):
+        v=self.w.DWORD(); return v.value if self.k.ProcessIdToSessionId(pid,self.c.byref(v)) else None
+    def local_meta(self,h):
+        if not h: return {}
+        pid=self.pid(h)
+        return {'exe':self.proc(pid),'class':self.winstr(h,'GetClassNameW'),
+                'session':self.session(pid),'tool_session':self.session(os.getpid())}
+    def target_from_point(self):
+        self.proc_cache.clear(); pt=self.w.POINT()
+        if not self.u.GetCursorPos(self.c.byref(pt)): return {'error':'NO_CURSOR'}
+        h=self.u.WindowFromPoint(pt); root=self.u.GetAncestor(h,2) if h else None
+        root=root or h
+        if not root or self.pid(root) in (os.getpid(),os.getppid()): return {'error':'SELECT_OTHER_WINDOW'}
+        self.target=(root,self.pid(root)); self.known_related=set(); self.baseline=set()
+        @self.cb
+        def cb(w,_):
+            self.baseline.add(w); return True
+        self.u.EnumWindows(cb,0)
+        return {'target':self.anon.token(root),'hit':self.metadata(h),'root':self.metadata(root),
+                'same_session':self.session(self.pid(root))==self.session(os.getpid()) if self.session(self.pid(root)) is not None and self.session(os.getpid()) is not None else None,
+                'local_only':{'hit':self.local_meta(h),'root':self.local_meta(root)}}
+    def native_children(self,h):
+        counts=Counter(); kinds=Counter(); total=0
+        @self.cb
+        def cb(ch,_):
+            nonlocal total
+            total+=1; cl=self.winstr(ch,'GetClassNameW')
+            counts[class_kind(cl)]+=1; kinds[process_kind(self.proc(self.pid(ch)))]+=1
+            return total<300
+        self.u.EnumChildWindows(h,cb,0)
+        return {'total':total,'classes':dict(counts),'processes':dict(kinds),'limited':total>=300}
+    def deep(self):
+        if not self.target: return {'error':'NO_TARGET'}
+        h,pid=self.target
+        if not self.u.IsWindow(h) or self.pid(h)!=pid: return {'error':'TARGET_GONE'}
+        native=self.native_children(h)
+        root=self.out(self.auto,6,(self.w.HWND,),(h,))
+        if not root: return {'native':native,'error':'NO_ROOT'}
+        counts=Counter(); examples=[]; pending=[(root,0)]; n=0; limited=False
+        try:
+            while pending and n<240:
+                e,depth=pending.pop(0)
+                try:
+                    typ=self.number(e,21); name=self.string(e,23); kind=label_kind(name); n+=1
+                    counts[TYPES.get(typ,'Other')]+=1
+                    if (kind!='OTHER' or typ in (50000,50031,50019,50030,50021)) and len(examples)<60:
+                        examples.append(self.element(e,typ,True))
+                    if depth>=14:
+                        limited=True; continue
+                    ch=self.out(self.walker,4,(self.p,),(e,))
+                    while ch:
+                        if n+len(pending)>=240:
+                            self.release(ch); limited=True; break
+                        pending.append((ch,depth+1))
+                        ch=self.out(self.walker,6,(self.p,),(ch,))
+                finally: self.release(e)
+            limited=limited or bool(pending)
+        finally:
+            for e,_ in pending: self.release(e)
+        return {'native':native,'nodes':n,'types':dict(counts),'limited':limited,'elements':examples}
     def windows(self):
         rows=[]
         @self.cb
@@ -155,14 +228,21 @@ class WinProbe:
         owners={r[0] for r in rows if process_kind(self.proc(r[1])) in ('EDGE','IE','PDF')}
         selected=[]; counts=Counter(); fg=self.u.GetForegroundWindow()
         for h,pid,cl,owner in rows:
-            if pid==os.getpid(): continue
+            if pid in (os.getpid(),os.getppid()): continue
             proc=process_kind(self.proc(pid)); cls=class_kind(cl); raw=self.winstr(h,'GetWindowTextW')
             counts[proc]+=1
             kind=candidate_kind(proc,cls,label_kind(raw),'microsoft edge' in raw.casefold(),owner in owners)
+            if self.target:
+                th,tp=self.target
+                if h==th and pid==tp: kind='TARGET'
+                elif owner==th or owner in self.known_related: kind='RELATED'
+                elif h in self.known_related or (pid==tp and h not in self.baseline): kind='RELATED'
+                else: kind=None
+                if kind=='RELATED': self.known_related.add(h)
             if kind: selected.append((h,kind,proc,cls))
         # Prioritize the active window and any Save As dialogs; cap UIA work.
-        selected.sort(key=lambda r:(r[0]!=fg,r[1]!='SAVE_DIALOG'))
-        inventory={'visible':sum(counts.values()),'categories':dict(sorted(counts.items())), 'foreground':self.metadata(fg), 'candidates':len(selected),'scan_limit':max(0,len(selected)-12)}
+        selected.sort(key=lambda r:(r[1]!='TARGET',r[0]!=fg,r[1]!='SAVE_DIALOG'))
+        inventory={'visible':sum(counts.values()),'categories':dict(sorted(counts.items())), 'foreground':self.metadata(fg), 'candidates':len(selected),'scan_limit':max(0,len(selected)-12),'manual_target':bool(self.target),'target_alive':bool(self.target and self.u.IsWindow(self.target[0]) and self.pid(self.target[0])==self.target[1])}
         return selected[:12],inventory
     def element(self,e,typ,detail=False):
         name=self.string(e,23); kind=label_kind(name); rt=self.runtime(e)
@@ -172,7 +252,17 @@ class WinProbe:
             try: data['selected']=self.number(p,6) if p else None
             finally: self.release(p)
         if detail or kind in ('SAVE','SAVE_AS','PRINT'):
-            data['invoke']=self.pattern(e,10000); data['legacy']=self.pattern(e,10018)
+            data['invoke']=self.pattern(e,10000)
+            lp=self.out(e,16,(self.i,),(10018,))
+            try:
+                data['legacy']=bool(lp)
+                if lp:
+                    data['legacy_role']=self.number(lp,10)
+                    flags=self.number(lp,11)
+                    data['legacy_state']=hex(flags & 0xffffffff) if flags is not None else None
+                    # Record only presence, not potentially sensitive provider strings.
+                    data['legacy_action']=bool(self.string(lp,15))
+            finally: self.release(lp)
         return data
     def scan(self,h):
         root=self.out(self.auto,6,(self.w.HWND,),(h,)); result=[]; limits=[]
@@ -184,14 +274,14 @@ class WinProbe:
                 try:
                     n=self.number(arr,3)
                     if n is None: limits.append(TYPES[typ]+'_ERROR'); continue
-                    cap=180 if typ in (50000,50035,50011) else 80
+                    cap=180 if typ in (50000,50031,50011) else 80
                     if n>cap: limits.append(TYPES[typ]+'_LIMIT')
                     for i in range(min(n,cap)):
                         e=self.out(arr,4,(self.i,),(i,))
                         if not e: continue
                         try:
                             # Do not retain noncandidate button labels or identifiers.
-                            if typ in (50000,50035,50011) and label_kind(self.string(e,23))=='OTHER': continue
+                            if typ in (50000,50031,50011) and label_kind(self.string(e,23))=='OTHER': continue
                             result.append(self.element(e,typ))
                         finally: self.release(e)
                 finally: self.release(arr)
@@ -209,11 +299,19 @@ class WinProbe:
         self.proc_cache.clear()
         pt=self.w.POINT(); self.u.GetCursorPos(self.c.byref(pt))
         hwnd=self.u.WindowFromPoint(pt); root=self.u.GetAncestor(hwnd,2) if hwnd else None
-        meta={'hit':self.metadata(hwnd),'root':self.metadata(root or hwnd)}
+        meta={'hit':self.metadata(hwnd),'root':self.metadata(root or hwnd),'local_only':{'hit':self.local_meta(hwnd),'root':self.local_meta(root or hwnd)}}
         e=self.out(self.auto,7,(self.w.POINT,),(pt,))
         if not e: return {**meta,'error':'NO_ELEMENT'}
         try:
-            return {**meta,**self.element(e,self.number(e,21),True)}
+            item=self.element(e,self.number(e,21),True)
+            parent=self.out(self.walker,3,(self.p,),(e,))
+            try:
+                if parent: item['parent_type']=TYPES.get(self.number(parent,21),'Other')
+            finally: self.release(parent)
+            child=self.out(self.walker,4,(self.p,),(e,))
+            try: item['has_child']=bool(child)
+            finally: self.release(child)
+            return {**meta,**item}
         finally: self.release(e)
 
 def worker():
@@ -224,6 +322,8 @@ def worker():
         try:
             cmd=line.strip()
             if cmd=='point': send({'point':p.point()})
+            elif cmd=='target': send({'target':p.target_from_point()})
+            elif cmd=='deep': send({'deep':p.deep()})
             elif cmd=='native':
                 _,inventory=p.windows(); send({'native':inventory})
             elif cmd=='scan':
@@ -236,21 +336,22 @@ def format_snapshot(rows,inventory=None):
     if inventory is not None:
         lines.append('WINDOWS visible='+str(inventory['visible'])+' candidates='+str(inventory['candidates'])+' limit='+str(inventory['scan_limit'])+' '+ ' '.join(k+'='+str(v) for k,v in inventory['categories'].items()))
         lines.append('FOREGROUND '+inventory['foreground']['process']+' '+inventory['foreground']['class'])
-    if not rows: lines.append('EDGE/DIALOG not found')
+    if inventory and inventory.get('manual_target'): lines.append('TARGET alive='+str(int(inventory.get('target_alive',False))))
+    if not rows: lines.append('TARGET not found' if inventory and inventory.get('manual_target') else 'EDGE/DIALOG not found / use target selection')
     for w in rows:
         es=w['elements']; state='MIN' if w['minimized'] else ('FRONT' if w['foreground'] else 'BACK')
         counts=Counter(e['type'] for e in es); tabs=[e for e in es if e['type']=='TabItem']; saves=[e for e in es if e['kind'] in ('SAVE','SAVE_AS')]
         lines.append(f"{w['kind']} W{w['window']} {state} {w.get('process','?')}/{w.get('class','?')} title={w['title_id']} tabs={len(tabs)} docs={counts['Document']} toolbar={counts['ToolBar']} save={len(saves)}")
         for e in tabs: lines.append(f"  TAB T{e['id']} name={e['name_id']} selected={e.get('selected')} off={e['offscreen']}")
-        for e in saves: lines.append(f"  {e['kind']} {e['type']} enabled={e['enabled']} off={e['offscreen']} invoke={int(e.get('invoke',False))} legacy={int(e.get('legacy',False))}")
+        for e in saves: lines.append(f"  {e['kind']} {e['type']} enabled={e['enabled']} off={e['offscreen']} invoke={int(e.get('invoke',False))} legacy={int(e.get('legacy',False))} legacy_action={int(e.get('legacy_action',False))}")
         if w['limits']: lines.append('  incomplete: '+','.join(w['limits']))
     return '\n'.join(lines) if lines else 'EDGE/DIALOG not found'
 
 def gui():
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    root=tk.Tk(); root.title('Drawing UI Inspector v'+VERSION); root.geometry('800x560'); root.minsize(640,400)
-    state={'proc':None,'q':None,'running':False,'pending':None,'start':0,'last':None,'next':0,'points':0,'scans':0,'changes':0,'timeouts':0,'point_due':None,'worker_gen':0,'native_due':False}
+    root=tk.Tk(); root.title('Drawing UI Inspector v'+VERSION); root.geometry('960x600'); root.minsize(640,400)
+    state={'proc':None,'q':None,'running':False,'pending':None,'start':0,'last':None,'next':0,'points':0,'scans':0,'changes':0,'timeouts':0,'point_due':None,'worker_gen':0,'native_due':False,'target_due':None,'deep_due':False,'target_set':False,'local_only':{}}
     logs=[]; status=tk.StringVar(value='停止中'); interval=tk.StringVar(value='0.8')
     bar=ttk.Frame(root,padding=8); bar.pack(fill='x')
     body=ttk.Frame(root,padding=(8,0,8,8)); body.pack(fill='both',expand=True)
@@ -285,17 +386,32 @@ def gui():
         try: val=float(interval.get()); assert .3<=val<=5
         except Exception: messagebox.showerror('設定','間隔は0.3〜5秒'); return
         logs.clear(); text.configure(state='normal'); text.delete('1.0','end'); text.configure(state='disabled')
-        state.update(running=True,start=time.monotonic(),last=None,scans=0,changes=0,timeouts=0,points=0,point_due=None,worker_gen=0,next=0,interval=val,native_due=True)
+        state.update(running=True,start=time.monotonic(),last=None,scans=0,changes=0,timeouts=0,points=0,point_due=None,worker_gen=0,next=0,interval=val,native_due=True,target_due=None,deep_due=False,target_set=False,local_only={})
         log('START v'+VERSION+' / read-only / anonymized / interval='+str(val)); status.set('監視開始中')
         try: spawn()
         except Exception as e: log('START_ERROR '+type(e).__name__); stop()
     def stop():
         if not state['running']: return
-        state['running']=False; state['point_due']=None; kill(); log(f"STOP scans={state['scans']} changes={state['changes']} point={state['points']} timeout={state['timeouts']}"); status.set('停止中')
+        state['running']=False; state['point_due']=None; state['target_due']=None; state['deep_due']=False; kill(); log(f"STOP scans={state['scans']} changes={state['changes']} point={state['points']} timeout={state['timeouts']}"); status.set('停止中')
     def mark(tag):
         if state['running']: log('MARK '+tag)
     def point():
         if state['running']: state['point_due']=time.monotonic()+3; log('POINT scheduled +3s'); status.set('3秒以内にカーソルを対象へ')
+    def select_target():
+        if state['running']:
+            state['target_due']=time.monotonic()+5; state['point_due']=None
+            log('TARGET scheduled +5s'); status.set('5秒以内にEdgeの画面へカーソルを移動')
+    def deep():
+        if state['running'] and state['target_set']:
+            state['deep_due']=True; log('DEEP scheduled'); status.set('詳細調査待ち')
+        else: status.set('先に監視対象を指定してください')
+    def show_local():
+        d=state['local_only']
+        if not d: status.set('対象指定または要素取得を先に実行'); return
+        lines=['社内画面表示専用（匿名ログには出力しません）']
+        for k,v in d.items():
+            lines.append(k+': '+str(v.get('exe','?'))+' / '+str(v.get('class','?'))+' / session='+str(v.get('session'))+' / tool_session='+str(v.get('tool_session')))
+        messagebox.showinfo('ローカル識別情報','\n'.join(lines))
     def native():
         if state['running']: state['native_due']=True; log('NATIVE scheduled')
     def copy(): root.clipboard_clear(); root.clipboard_append(''.join(logs)); status.set('匿名ログをコピーしました')
@@ -322,29 +438,41 @@ def gui():
                             state['next']=now+state['interval']; status.set('監視中 / '+str(state['scans'])+'回')
                         elif 'native' in d:
                             inv=d['native']; log('NATIVE '+json.dumps(inv,ensure_ascii=True,sort_keys=True)); status.set('ウィンドウ検出完了')
+                        elif 'target' in d:
+                            e=d['target']; state['local_only']=e.pop('local_only',{}); state['target_set']=state['target_set'] or 'target' in e
+                            state['last']=None; log('TARGET '+json.dumps(e,ensure_ascii=True)); status.set('監視対象登録完了' if 'target' in e else '対象指定失敗（既存対象は維持）')
+                        elif 'deep' in d:
+                            e=d['deep']; log('DEEP '+json.dumps({k:v for k,v in e.items() if k!='elements'},ensure_ascii=True))
+                            for item in e.get('elements',[]): log('ELEMENT '+json.dumps(item,ensure_ascii=True))
+                            status.set('詳細調査完了')
                         elif 'point' in d:
-                            state['points']+=1; e=d['point']; log('POINT '+json.dumps(e,ensure_ascii=True)); status.set('カーソル直下取得完了')
+                            state['points']+=1; e=d['point']; state['local_only']=e.pop('local_only',{}); log('POINT '+json.dumps(e,ensure_ascii=True)); status.set('カーソル直下取得完了')
                         else:
                             log('WORKER_ERROR '+str(d.get('fatal',d.get('error','EOF')))); stop(); break
-                if state['running'] and state['pending'] and now-state['pending'][1]>12:
+                if state['running'] and state['pending'] and now-state['pending'][1]>(25 if state['pending'][0]=='deep' else 12):
                     state['timeouts']+=1; log('TIMEOUT '+state['pending'][0]+' / observation gap'); kill()
-                    if state['timeouts']>=3: stop()
+                    if state['target_set'] or state['timeouts']>=3: log('対象指定の保持不可 / 再度監視開始・対象指定してください'); stop()
                     else: state['last']=None; spawn()
                 if state['running'] and not state['pending'] and state['proc']:
-                    due=state['point_due']; cmd=None
-                    if due is not None and now>=due: cmd='point'; state['point_due']=None
+                    td=state['target_due']; due=state['point_due']; cmd=None
+                    if td is not None:
+                        if now>=td: cmd='target'; state['target_due']=None
+                    elif due is not None and now>=due: cmd='point'; state['point_due']=None
+                    elif due is None and state['deep_due']: cmd='deep'; state['deep_due']=False
                     elif due is None and state['native_due']: cmd='native'; state['native_due']=False
                     elif due is None and now>=state['next']: cmd='scan'
                     if cmd:
                         state['proc'].stdin.write(cmd+'\n'); state['proc'].stdin.flush(); state['pending']=(cmd,now)
         except Exception as e: log('MONITOR_ERROR '+type(e).__name__); stop()
         root.after(100,tick)
-    for title,fn in [('監視開始',start),('停止',stop),('元リンク操作',lambda:mark('LINK')),('PDF表示済',lambda:mark('PDF_VISIBLE')),('保存ダイアログ',lambda:mark('SAVE_DIALOG')),('3秒後に要素取得',point)]: ttk.Button(bar,text=title,command=fn).pack(side='left',padx=2)
+    for title,fn in [('監視開始',start),('停止',stop),('5秒後に対象指定',select_target),('元リンク操作',lambda:mark('LINK')),('PDF表示済',lambda:mark('PDF_VISIBLE')),('保存ダイアログ',lambda:mark('SAVE_DIALOG')),('3秒後に要素取得',point)]: ttk.Button(bar,text=title,command=fn).pack(side='left',padx=2)
     b2=ttk.Frame(root,padding=(8,0,8,6)); b2.pack(fill='x',before=body)
     ttk.Label(b2,text='監視間隔(秒)').pack(side='left'); ttk.Entry(b2,width=5,textvariable=interval).pack(side='left',padx=4)
+    ttk.Button(b2,text='詳細調査',command=deep).pack(side='left',padx=4)
+    ttk.Button(b2,text='実名確認(社内のみ)',command=show_local).pack(side='left',padx=4)
     ttk.Button(b2,text='ウィンドウ検出',command=native).pack(side='left',padx=4)
     ttk.Button(b2,text='ログコピー',command=copy).pack(side='left',padx=4); ttk.Button(b2,text='TXT保存',command=save).pack(side='left'); ttk.Label(b2,textvariable=status).pack(side='right')
-    ttk.Label(root,text='監視のみ。URL・図番・ファイル名は出力しません。MIN=最小化 / BACK=背面 / FRONT=前面',padding=6).pack(side='bottom',fill='x')
+    ttk.Label(root,text='監視のみ。匿名ログにURL・図番・ファイル名・実名は出力しません。MIN=最小化 / BACK=背面 / FRONT=前面',padding=6).pack(side='bottom',fill='x')
     def close(): stop(); root.destroy()
     root.protocol('WM_DELETE_WINDOW',close); root.after(100,tick); root.mainloop()
 
