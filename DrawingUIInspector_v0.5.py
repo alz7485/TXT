@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Drawing UI Inspector 0.4 — Windows, Python 3.11+, standard library only.
+"""Drawing UI Inspector 0.5 — Windows, Python 3.11+, standard library only.
 Read-only local observation. No URLs, file paths, raw UI labels or screen capture in output.
 """
 import sys, os, time, json, threading, queue, subprocess, hashlib, secrets, re
 from collections import Counter
-VERSION = '0.4'
+VERSION = '0.5'
 TYPES = {50000:'Button',50005:'Hyperlink',50018:'Tab',50019:'TabItem',50021:'ToolBar',50025:'Custom',50030:'Document',50032:'Window',50033:'Pane',50035:'HeaderItem',50011:'MenuItem',50004:'Edit'}
 SCAN_TYPES = (50019,50030,50021,50000,50031,50011)
 TYPES.update({50001:'Calendar',50002:'CheckBox',50003:'ComboBox',50006:'Image',50007:'ListItem',50008:'List',50009:'Menu',50010:'MenuBar',50012:'ProgressBar',50013:'RadioButton',50014:'ScrollBar',50015:'Slider',50016:'Spinner',50017:'StatusBar',50020:'Text',50022:'ToolTip',50023:'Tree',50024:'TreeItem',50026:'Group',50027:'Thumb',50028:'DataGrid',50029:'DataItem',50031:'SplitButton',50034:'Header',50036:'Table',50037:'TitleBar',50038:'Separator'})
@@ -49,7 +49,9 @@ def candidate_kind(proc, cls, label, edge_title=False, related=False):
     return None
 
 class Anon:
-    def __init__(self): self.key=secrets.token_bytes(32)
+    def __init__(self):
+        key=os.environ.get('DRAWING_UI_ANON_KEY')
+        self.key=bytes.fromhex(key) if key else secrets.token_bytes(32)
     def token(self, data):
         return hashlib.blake2b(repr(data).encode('utf-8','replace'),key=self.key,digest_size=6).hexdigest()
 
@@ -101,11 +103,14 @@ class WinProbe:
             if not self.conditions[typ]: raise RuntimeError('UIA_CONDITION')
         self.proc_cache={}
         self.target=None
-        self.gui_pid=os.getppid()
+        self.gui_pid=int(os.environ.get('DRAWING_UI_GUI_PID',os.getppid()))
         self.listed={}
         self.known_related=set()
         self.baseline=set()
         self.walker=self.out(self.auto,16)
+        self.acc=c.WinDLL('oleacc')
+        bind(self.acc,'AccessibleObjectFromPoint',self.i,w.POINT,c.POINTER(self.p),c.POINTER(Variant))
+        bind(self.a,'VariantClear',self.i,c.POINTER(Variant))
         if not self.walker: raise RuntimeError('UIA_WALKER')
     def call(self,obj,index,types,args,restype=None):
         c=self.c; p=self.p
@@ -192,7 +197,8 @@ class WinProbe:
         self.u.EnumWindows(cb,0)
         return {'target':self.anon.token(root),'hit':self.metadata(hit),'root':self.metadata(root),
                 'same_session':self.session(pid)==self.session(os.getpid()) if self.session(pid) is not None and self.session(os.getpid()) is not None else None,
-                'local_only':{'hit':self.local_meta(hit),'root':self.local_meta(root)}}
+                'local_only':{'hit':self.local_meta(hit),'root':self.local_meta(root)},
+                'restore_private':[int(root),pid]}
     def target_from_list(self,key):
         self.proc_cache.clear(); selected=self.listed.get(key)
         if not selected: return {'error':'LIST_EXPIRED'}
@@ -254,7 +260,7 @@ class WinProbe:
         owners={r[0] for r in rows if process_kind(self.proc(r[1])) in ('EDGE','IE','PDF')}
         selected=[]; counts=Counter(); fg=self.u.GetForegroundWindow()
         for h,pid,cl,owner in rows:
-            if pid in (os.getpid(),os.getppid()): continue
+            if pid in (os.getpid(),self.gui_pid): continue
             proc=process_kind(self.proc(pid)); cls=class_kind(cl); raw=self.winstr(h,'GetWindowTextW')
             counts[proc]+=1
             kind=candidate_kind(proc,cls,label_kind(raw),'microsoft edge' in raw.casefold(),owner in owners)
@@ -313,14 +319,39 @@ class WinProbe:
                 finally: self.release(arr)
         finally: self.release(root)
         return result,limits
-    def snapshot(self):
+    def snapshot(self,native_only=False):
         candidates,inventory=self.windows(); fg=self.u.GetForegroundWindow(); result=[]
         for h,kind,proc,cls in candidates:
             minimized=bool(self.u.IsIconic(h)); raw=self.winstr(h,'GetWindowTextW')
             # Remote client is only an environment clue, not a local browser.
-            elements,limits=([],['REMOTE_SURFACE']) if kind=='REMOTE_CANDIDATE' else self.scan(h)
+            if kind=='REMOTE_CANDIDATE': elements,limits=[],['REMOTE_SURFACE']
+            elif minimized: elements,limits=[],['MIN_NATIVE_ONLY']
+            elif native_only: elements,limits=[],['RECOVERY_NATIVE_ONLY']
+            else: elements,limits=self.scan(h)
             result.append({'window':self.anon.token(h),'kind':kind,'process':proc,'class':cls,'title_id':self.anon.token(raw),'minimized':minimized,'foreground':h==fg,'elements':elements,'limits':limits})
         return result,inventory
+    def msaa_point(self,pt):
+        acc=self.p(); child=self.Variant()
+        hr=self.acc.AccessibleObjectFromPoint(pt,self.c.byref(acc),self.c.byref(child))
+        try:
+            if hr<0 or not acc: return {'available':False}
+            result={'available':True}
+            for label,index in [('name_kind',10),('default_action',20)]:
+                out=self.out(acc,index,(self.Variant,),(child,))
+                try:
+                    val=self.c.wstring_at(out) if out else ''
+                    result[label]=label_kind(val) if label=='name_kind' else bool(val)
+                finally:
+                    if out: self.a.SysFreeString(out)
+            for label,index in [('role',13),('state',14)]:
+                v=self.Variant()
+                try:
+                    hr=self.call(acc,index,(self.Variant,self.c.POINTER(self.Variant)),(child,self.c.byref(v)))
+                    result[label]=v.data.lVal if hr>=0 and v.vt==3 else None
+                finally: self.a.VariantClear(self.c.byref(v))
+            return result
+        finally:
+            self.a.VariantClear(self.c.byref(child)); self.release(acc)
     def point(self):
         self.proc_cache.clear()
         pt=self.w.POINT(); self.u.GetCursorPos(self.c.byref(pt))
@@ -355,8 +386,12 @@ def worker():
             elif cmd=='deep': send({'deep':p.deep()})
             elif cmd=='native':
                 _,inventory=p.windows(); send({'native':inventory})
-            elif cmd=='scan':
-                rows,inventory=p.snapshot(); send({'snapshot':rows,'inventory':inventory})
+            elif cmd in ('scan','scan_native'):
+                rows,inventory=p.snapshot(cmd=='scan_native'); send({'snapshot':rows,'inventory':inventory})
+            elif cmd.startswith('restore '):
+                h,pid=map(int,cmd.split()[1:]); send({'restored':p.register(h,expected_pid=pid)})
+            elif cmd=='msaa':
+                pt=p.w.POINT(); p.u.GetCursorPos(p.c.byref(pt)); send({'msaa':p.msaa_point(pt)})
             elif cmd=='quit': break
         except Exception as e: send({'error':type(e).__name__})
 
@@ -370,7 +405,9 @@ def format_snapshot(rows,inventory=None):
     for w in rows:
         es=w['elements']; state='MIN' if w['minimized'] else ('FRONT' if w['foreground'] else 'BACK')
         counts=Counter(e['type'] for e in es); tabs=[e for e in es if e['type']=='TabItem']; saves=[e for e in es if e['kind'] in ('SAVE','SAVE_AS')]
-        lines.append(f"{w['kind']} W{w['window']} {state} {w.get('process','?')}/{w.get('class','?')} title={w['title_id']} tabs={len(tabs)} docs={counts['Document']} toolbar={counts['ToolBar']} save={len(saves)}")
+        native_only=any(x in w['limits'] for x in ('MIN_NATIVE_ONLY','RECOVERY_NATIVE_ONLY','REMOTE_SURFACE'))
+        detail='tabs=? docs=? toolbar=? save=? (未調査)' if native_only else f"tabs={len(tabs)} docs={counts['Document']} toolbar={counts['ToolBar']} save={len(saves)}"
+        lines.append(f"{w['kind']} W{w['window']} {state} {w.get('process','?')}/{w.get('class','?')} title={w['title_id']} {detail}")
         for e in tabs: lines.append(f"  TAB T{e['id']} name={e['name_id']} selected={e.get('selected')} off={e['offscreen']}")
         for e in saves: lines.append(f"  {e['kind']} {e['type']} enabled={e['enabled']} off={e['offscreen']} invoke={int(e.get('invoke',False))} legacy={int(e.get('legacy',False))} legacy_action={int(e.get('legacy_action',False))}")
         if w['limits']: lines.append('  incomplete: '+','.join(w['limits']))
@@ -399,7 +436,9 @@ def gui():
                 except Exception: pass
     def spawn():
         q=queue.Queue(); state['q']=q
-        p=subprocess.Popen([sys.executable,os.path.abspath(__file__),'--worker'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding='utf-8',bufsize=1,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        env=dict(os.environ,DRAWING_UI_ANON_KEY=state['anon_key'],DRAWING_UI_GUI_PID=str(os.getpid()))
+        args=[sys.executable,'--worker'] if getattr(sys,'frozen',False) else [sys.executable,os.path.abspath(__file__),'--worker']
+        p=subprocess.Popen(args,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding='utf-8',bufsize=1,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         state['proc']=p; state['pending']=('init',time.monotonic()); state['worker_gen']+=1
         def reader():
             try:
@@ -416,6 +455,7 @@ def gui():
         except Exception: messagebox.showerror('設定','間隔は0.3〜5秒'); return
         logs.clear(); text.configure(state='normal'); text.delete('1.0','end'); text.configure(state='disabled')
         state.update(running=True,start=time.monotonic(),last=None,scans=0,changes=0,timeouts=0,points=0,point_due=None,worker_gen=0,next=0,interval=val,native_due=True,target_due=None,deep_due=False,target_set=False,local_only={},point_local={},list_due=False,select_key=None,hidden=False,picker=None)
+        state.update(anon_key=secrets.token_hex(32),restore_private=None,restore_due=False,recover_until=0,consecutive_timeouts=0,msaa_due=None)
         log('START v'+VERSION+' / read-only / anonymized / interval='+str(val)); status.set('監視開始中')
         try: spawn()
         except Exception as e: log('START_ERROR '+type(e).__name__); stop()
@@ -432,12 +472,13 @@ def gui():
         if state['running']: log('MARK '+tag)
     def hide_for_capture(kind,delay):
         if not state['running'] or state['hidden'] or state['picker'] is not None: return
-        state['target_due']=None; state['point_due']=None
+        state['target_due']=None; state['point_due']=None; state['msaa_due']=None
         state[kind+'_due']=time.monotonic()+delay
         state['hidden']=True
         log(kind.upper()+' scheduled +'+str(delay)+'s / inspector hidden')
         root.withdraw()
     def point(): hide_for_capture('point',3)
+    def msaa(): hide_for_capture('msaa',5)
     def select_target(): hide_for_capture('target',5)
     def request_list():
         if not state['running']: status.set('先に監視開始を押してください'); return
@@ -494,10 +535,21 @@ def gui():
                     while True:
                         try: d=q.get_nowait()
                         except queue.Empty: break
+                        completed=state['pending'][0] if state['pending'] else ''
                         state['pending']=None
-                        if 'ready' in d: log('UIA_READY'); status.set('監視中')
+                        if 'ready' in d:
+                            log('UIA_READY'); status.set('監視中')
+                            state['restore_due']=bool(state['restore_private']) and state['target_set']
+                        elif 'restored' in d:
+                            e=d['restored']; e.pop('local_only',None); e.pop('restore_private',None)
+                            if 'target' in e:
+                                log('TARGET_RESTORED'); state['last']=None
+                            else:
+                                state['target_set']=False; state['restore_private']=None; log('TARGET_RESTORE_FAILED / 再指定してください')
                         elif 'snapshot' in d:
-                            state['scans']+=1; s=format_snapshot(d['snapshot'],d.get('inventory'))
+                            state['scans']+=1
+                            if completed=='scan': state['consecutive_timeouts']=0
+                            s=format_snapshot(d['snapshot'],d.get('inventory'))
                             if s!=state['last']: log('CHANGE\n'+s); state['last']=s; state['changes']+=1
                             state['next']=now+state['interval']; status.set('監視中 / '+str(state['scans'])+'回')
                         elif 'native' in d:
@@ -506,25 +558,35 @@ def gui():
                             log('WINDOW_LIST count='+str(len(d['window_list']))); show_picker(d['window_list'])
                         elif 'target' in d:
                             restore(); e=d['target']; local=e.pop('local_only',{})
-                            if 'target' in e: state['local_only']=local
+                            private=e.pop('restore_private',None)
+                            if 'target' in e:
+                                state['local_only']=local; state['restore_private']=private
                             state['target_set']=state['target_set'] or 'target' in e
                             state['last']=None; log('TARGET '+json.dumps(e,ensure_ascii=True)); status.set('監視対象登録完了' if 'target' in e else '対象指定失敗（既存対象は維持）')
                         elif 'deep' in d:
                             e=d['deep']; log('DEEP '+json.dumps({k:v for k,v in e.items() if k!='elements'},ensure_ascii=True))
                             for item in e.get('elements',[]): log('ELEMENT '+json.dumps(item,ensure_ascii=True))
                             status.set('詳細調査完了')
+                        elif 'msaa' in d:
+                            restore(); log('MSAA_POINT '+json.dumps(d['msaa'],ensure_ascii=True)); status.set('MSAA取得完了')
                         elif 'point' in d:
                             restore(); state['points']+=1; e=d['point']; state['point_local']=e.pop('local_only',{}); log('POINT '+json.dumps(e,ensure_ascii=True)); status.set('カーソル直下取得完了')
                         else:
                             log('WORKER_ERROR '+str(d.get('fatal',d.get('error','EOF')))); stop(); break
                 if state['running'] and state['pending'] and now-state['pending'][1]>(25 if state['pending'][0]=='deep' else 12):
-                    restore(); state['target_due']=None; state['point_due']=None
-                    state['timeouts']+=1; log('TIMEOUT '+state['pending'][0]+' / observation gap'); kill()
-                    if state['target_set'] or state['timeouts']>=3: log('対象指定の保持不可 / 再度監視開始・対象指定してください'); stop()
-                    else: state['last']=None; spawn()
+                    restore(); state['target_due']=None; state['point_due']=None; state['msaa_due']=None
+                    state['timeouts']+=1; state['consecutive_timeouts']+=1; log('TIMEOUT '+state['pending'][0].split()[0]+' / observation gap'); kill()
+                    if state['consecutive_timeouts']>=3:
+                        log('連続タイムアウト / 安全停止'); stop()
+                    else:
+                        state['last']=None; state['recover_until']=now+8; log('RECOVERY / 8秒間はウィンドウ状態のみ確認'); spawn()
                 if state['running'] and not state['pending'] and state['proc']:
                     td=state['target_due']; due=state['point_due']; cmd=None
-                    if td is not None:
+                    if state['restore_due']:
+                        h,pid=state['restore_private']; cmd=f'restore {h} {pid}'; state['restore_due']=False
+                    elif state['msaa_due'] is not None:
+                        if now>=state['msaa_due']: cmd='msaa'; state['msaa_due']=None
+                    elif td is not None:
                         if now>=td: cmd='target'; state['target_due']=None
                     elif due is not None:
                         if now>=due: cmd='point'; state['point_due']=None
@@ -533,7 +595,7 @@ def gui():
                     elif state['picker'] is not None: pass
                     elif due is None and state['deep_due']: cmd='deep'; state['deep_due']=False
                     elif due is None and state['native_due']: cmd='native'; state['native_due']=False
-                    elif due is None and now>=state['next']: cmd='scan'
+                    elif due is None and now>=state['next']: cmd='scan_native' if now<state['recover_until'] else 'scan'
                     if cmd:
                         state['proc'].stdin.write(cmd+'\n'); state['proc'].stdin.flush(); state['pending']=(cmd,now)
         except Exception as e: log('MONITOR_ERROR '+type(e).__name__); stop()
@@ -541,6 +603,7 @@ def gui():
     for title,fn in [('監視開始',start),('停止',stop),('一覧から対象指定',request_list),('5秒後に対象指定',select_target),('元リンク操作',lambda:mark('LINK')),('PDF表示済',lambda:mark('PDF_VISIBLE')),('保存ダイアログ',lambda:mark('SAVE_DIALOG')),('3秒後に要素取得',point)]: ttk.Button(bar,text=title,command=fn).pack(side='left',padx=2)
     b2=ttk.Frame(root,padding=(8,0,8,6)); b2.pack(fill='x',before=body)
     ttk.Label(b2,text='監視間隔(秒)').pack(side='left'); ttk.Entry(b2,width=5,textvariable=interval).pack(side='left',padx=4)
+    ttk.Button(b2,text='5秒後にMSAA取得',command=msaa).pack(side='left',padx=4)
     ttk.Button(b2,text='詳細調査',command=deep).pack(side='left',padx=4)
     ttk.Button(b2,text='実名確認(社内のみ)',command=show_local).pack(side='left',padx=4)
     ttk.Button(b2,text='ウィンドウ検出',command=native).pack(side='left',padx=4)
