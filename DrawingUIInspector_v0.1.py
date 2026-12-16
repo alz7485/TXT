@@ -1,0 +1,293 @@
+# -*- coding: utf-8 -*-
+"""Drawing UI Inspector 0.1 — Windows, Python 3.11+, standard library only.
+Read-only local observation. No URLs, file paths, raw UI labels or screen capture in output.
+"""
+import sys, os, time, json, threading, queue, subprocess, hashlib, secrets, re
+from collections import Counter
+VERSION = '0.1'
+TYPES = {50000:'Button',50005:'Hyperlink',50018:'Tab',50019:'TabItem',50021:'ToolBar',50025:'Custom',50030:'Document',50032:'Window',50033:'Pane',50035:'SplitButton',50011:'MenuItem',50004:'Edit'}
+SCAN_TYPES = (50019,50030,50021,50000,50035,50011)
+
+def label_kind(s):
+    s = s.strip().casefold().replace('&','')
+    if re.match(r'^(名前を付けて保存|名前をつけて保存|別名で保存|save as)(?:\s|$|[（(:…])',s): return 'SAVE_AS'
+    if re.match(r'^(保存|ファイルを保存|コピーを保存|save|save a copy|save file|download|ダウンロード)(?:\s*\(|\s*（|\s*…|\s*\.\.\.|\s*$)',s): return 'SAVE'
+    if s in ('印刷','print','印刷する'): return 'PRINT'
+    if s in ('キャンセル','cancel'): return 'CANCEL'
+    return 'OTHER'
+
+class Anon:
+    def __init__(self): self.key=secrets.token_bytes(32)
+    def token(self, data):
+        return hashlib.blake2b(repr(data).encode('utf-8','replace'),key=self.key,digest_size=6).hexdigest()
+
+class WinProbe:
+    def __init__(self):
+        import ctypes as c
+        from ctypes import wintypes as w
+        import uuid
+        self.c,self.w=c,w; self.anon=Anon(); self.p=c.c_void_p; self.i=c.c_int32
+        self.u=c.WinDLL('user32'); self.k=c.WinDLL('kernel32'); self.o=c.OleDLL('ole32'); self.a=c.WinDLL('oleaut32')
+        self.cb=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+        def bind(d,n,r,*a):
+            f=getattr(d,n); f.restype=r; f.argtypes=list(a); return f
+        bind(self.u,'EnumWindows',w.BOOL,self.cb,w.LPARAM)
+        bind(self.u,'IsWindowVisible',w.BOOL,w.HWND); bind(self.u,'IsIconic',w.BOOL,w.HWND)
+        bind(self.u,'GetForegroundWindow',w.HWND); bind(self.u,'GetWindow',w.HWND,w.HWND,w.UINT)
+        bind(self.u,'GetWindowThreadProcessId',w.DWORD,w.HWND,c.POINTER(w.DWORD))
+        bind(self.u,'GetClassNameW',c.c_int,w.HWND,w.LPWSTR,c.c_int)
+        bind(self.u,'GetWindowTextW',c.c_int,w.HWND,w.LPWSTR,c.c_int)
+        bind(self.u,'GetCursorPos',w.BOOL,c.POINTER(w.POINT))
+        bind(self.k,'OpenProcess',w.HANDLE,w.DWORD,w.BOOL,w.DWORD)
+        bind(self.k,'QueryFullProcessImageNameW',w.BOOL,w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD))
+        bind(self.k,'CloseHandle',w.BOOL,w.HANDLE)
+        bind(self.a,'SysFreeString',None,self.p)
+        bind(self.a,'SafeArrayDestroy',self.i,self.p)
+        for n in ('SafeArrayGetLBound','SafeArrayGetUBound'): bind(self.a,n,self.i,self.p,w.UINT,c.POINTER(c.c_long))
+        bind(self.a,'SafeArrayGetElement',self.i,self.p,c.POINTER(c.c_long),self.p)
+        self.o.CoInitializeEx(None,0)
+        cls=(c.c_ubyte*16).from_buffer_copy(uuid.UUID('ff48dba4-60ef-4201-aa87-54103eef594e').bytes_le)
+        iid=(c.c_ubyte*16).from_buffer_copy(uuid.UUID('30cbe57d-d9d0-452a-ab13-7ac5ac4825ee').bytes_le)
+        self.auto=self.p(); self.o.CoCreateInstance(c.byref(cls),None,1,c.byref(iid),c.byref(self.auto))
+        if not self.auto: raise RuntimeError('UIA_INIT')
+        # VARIANT: union is 16 bytes on x64 (BRECORD) and 8 on x86.
+        class Record(c.Structure): _fields_=[('a',c.c_void_p),('b',c.c_void_p)]
+        class Data(c.Union): _fields_=[('lVal',c.c_int32),('llVal',c.c_int64),('record',Record)]
+        class Variant(c.Structure): _fields_=[('vt',c.c_ushort),('r1',c.c_ushort),('r2',c.c_ushort),('r3',c.c_ushort),('data',Data)]
+        self.Variant=Variant
+        self.conditions={}
+        for typ in SCAN_TYPES:
+            v=Variant(); v.vt=3; v.data.lVal=typ
+            self.conditions[typ]=self.out(self.auto,23,(self.i,Variant),(30003,v))
+            if not self.conditions[typ]: raise RuntimeError('UIA_CONDITION')
+        self.proc_cache={}
+    def call(self,obj,index,types,args,restype=None):
+        c=self.c; p=self.p
+        if not obj: raise RuntimeError('NULL')
+        v=c.cast(obj,c.POINTER(c.POINTER(p))).contents
+        return c.WINFUNCTYPE(restype or self.i,p,*types)(v[index])(obj,*args)
+    def out(self,obj,index,types=(),args=()):
+        v=self.p(); hr=self.call(obj,index,types+(self.c.POINTER(self.p),),args+(self.c.byref(v),))
+        return v if hr>=0 else self.p()
+    def release(self,obj):
+        if obj: self.call(obj,2,(),(),self.c.c_uint32)
+    def number(self,obj,index):
+        v=self.i(); hr=self.call(obj,index,(self.c.POINTER(self.i),),(self.c.byref(v),)); return v.value if hr>=0 else None
+    def string(self,obj,index):
+        v=self.out(obj,index)
+        try: return self.c.wstring_at(v) if v else ''
+        finally:
+            if v: self.a.SysFreeString(v)
+    def runtime(self,obj):
+        sa=self.out(obj,4)
+        if not sa: return None
+        try:
+            lo=self.c.c_long(); hi=self.c.c_long()
+            if self.a.SafeArrayGetLBound(sa,1,self.c.byref(lo))<0 or self.a.SafeArrayGetUBound(sa,1,self.c.byref(hi))<0: return None
+            if not 0<=hi.value-lo.value<64: return None
+            result=[]
+            for i in range(lo.value,hi.value+1):
+                idx=self.c.c_long(i); val=self.i()
+                if self.a.SafeArrayGetElement(sa,self.c.byref(idx),self.c.byref(val))<0: return None
+                result.append(val.value)
+            return tuple(result)
+        finally: self.a.SafeArrayDestroy(sa)
+    def pattern(self,obj,pid):
+        p=self.out(obj,16,(self.i,),(pid,))
+        try: return bool(p)
+        finally: self.release(p)
+    def proc(self,pid):
+        if pid in self.proc_cache: return self.proc_cache[pid]
+        h=self.k.OpenProcess(0x1000,False,pid); n='unknown'
+        if h:
+            try:
+                buf=self.c.create_unicode_buffer(32768); size=self.w.DWORD(len(buf))
+                if self.k.QueryFullProcessImageNameW(h,0,buf,self.c.byref(size)): n=os.path.basename(buf.value).lower()
+            finally: self.k.CloseHandle(h)
+        self.proc_cache[pid]=n; return n
+    def winstr(self,h,method):
+        b=self.c.create_unicode_buffer(512); getattr(self.u,method)(h,b,len(b)); return b.value
+    def windows(self):
+        rows=[]
+        @self.cb
+        def cb(h,_):
+            if not self.u.IsWindowVisible(h): return True
+            pid=self.w.DWORD(); self.u.GetWindowThreadProcessId(h,self.c.byref(pid))
+            rows.append((h,pid.value,self.winstr(h,'GetClassNameW'),self.u.GetWindow(h,4)))
+            return True
+        self.proc_cache.clear(); self.u.EnumWindows(cb,0)
+        edge=[r for r in rows if r[2]=='Chrome_WidgetWin_1' and self.proc(r[1])=='msedge.exe']
+        owners={r[0] for r in edge}; pids={r[1] for r in edge}
+        dialogs=[r for r in rows if r[2]=='#32770' and (r[1] in pids or r[3] in owners or self.proc(r[1]) in ('iexplore.exe','acrord32.exe','acrobat.exe','msedge.exe'))]
+        return edge,dialogs
+    def element(self,e,typ,detail=False):
+        name=self.string(e,23); kind=label_kind(name); rt=self.runtime(e)
+        data={'id':self.anon.token(rt if rt is not None else (typ,name,self.string(e,29))), 'type':TYPES.get(typ,'Other'), 'name_id':self.anon.token(name), 'kind':kind,'enabled':self.number(e,28),'offscreen':self.number(e,38)}
+        if typ==50019: # SelectionItem pattern and selected property
+            p=self.out(e,16,(self.i,),(10010,))
+            try: data['selected']=self.number(p,6) if p else None
+            finally: self.release(p)
+        if detail or kind in ('SAVE','SAVE_AS','PRINT'):
+            data['invoke']=self.pattern(e,10000); data['legacy']=self.pattern(e,10018)
+        return data
+    def scan(self,h):
+        root=self.out(self.auto,6,(self.w.HWND,),(h,)); result=[]; limits=[]
+        if not root: return result,['ROOT']
+        try:
+            for typ in SCAN_TYPES:
+                arr=self.out(root,6,(self.i,self.p),(4,self.conditions[typ]))
+                if not arr: limits.append(TYPES[typ]+'_ERROR'); continue
+                try:
+                    n=self.number(arr,3)
+                    if n is None: limits.append(TYPES[typ]+'_ERROR'); continue
+                    cap=180 if typ in (50000,50035,50011) else 80
+                    if n>cap: limits.append(TYPES[typ]+'_LIMIT')
+                    for i in range(min(n,cap)):
+                        e=self.out(arr,4,(self.i,),(i,))
+                        if not e: continue
+                        try:
+                            # Do not retain noncandidate button labels or identifiers.
+                            if typ in (50000,50035,50011) and label_kind(self.string(e,23))=='OTHER': continue
+                            result.append(self.element(e,typ))
+                        finally: self.release(e)
+                finally: self.release(arr)
+        finally: self.release(root)
+        return result,limits
+    def snapshot(self):
+        edge,dialogs=self.windows(); fg=self.u.GetForegroundWindow(); result=[]
+        for h,pid,cl,owner in edge+dialogs:
+            dialog=cl=='#32770'; minimized=bool(self.u.IsIconic(h)); raw=self.winstr(h,'GetWindowTextW')
+            elements,limits=self.scan(h)
+            result.append({'window':self.anon.token(h),'kind':('SAVE_DIALOG' if label_kind(raw)=='SAVE_AS' else 'DIALOG') if dialog else 'EDGE','title_id':self.anon.token(raw),'minimized':minimized,'foreground':h==fg,'elements':elements,'limits':limits})
+        return result
+    def point(self):
+        pt=self.w.POINT(); self.u.GetCursorPos(self.c.byref(pt))
+        e=self.out(self.auto,7,(self.w.POINT,),(pt,))
+        if not e: return {'error':'NO_ELEMENT'}
+        try:
+            # Only metadata, no raw text, even outside Edge.
+            return self.element(e,self.number(e,21),True)
+        finally: self.release(e)
+
+def worker():
+    def send(d): print(json.dumps(d,ensure_ascii=True),flush=True)
+    try: p=WinProbe(); send({'ready':True})
+    except Exception as e: send({'fatal':type(e).__name__}); return
+    for line in sys.stdin:
+        try:
+            cmd=line.strip()
+            if cmd=='point': send({'point':p.point()})
+            elif cmd=='scan': send({'snapshot':p.snapshot()})
+            elif cmd=='quit': break
+        except Exception as e: send({'error':type(e).__name__})
+
+def format_snapshot(rows):
+    lines=[]
+    for w in rows:
+        es=w['elements']; state='MIN' if w['minimized'] else ('FRONT' if w['foreground'] else 'BACK')
+        counts=Counter(e['type'] for e in es); tabs=[e for e in es if e['type']=='TabItem']; saves=[e for e in es if e['kind'] in ('SAVE','SAVE_AS')]
+        lines.append(f"{w['kind']} W{w['window']} {state} title={w['title_id']} tabs={len(tabs)} docs={counts['Document']} toolbar={counts['ToolBar']} save={len(saves)}")
+        for e in tabs: lines.append(f"  TAB T{e['id']} name={e['name_id']} selected={e.get('selected')} off={e['offscreen']}")
+        for e in saves: lines.append(f"  {e['kind']} {e['type']} enabled={e['enabled']} off={e['offscreen']} invoke={int(e.get('invoke',False))} legacy={int(e.get('legacy',False))}")
+        if w['limits']: lines.append('  incomplete: '+','.join(w['limits']))
+    return '\n'.join(lines) if lines else 'EDGE/DIALOG not found'
+
+def gui():
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+    root=tk.Tk(); root.title('Drawing UI Inspector v'+VERSION); root.geometry('800x560'); root.minsize(640,400)
+    state={'proc':None,'q':None,'running':False,'pending':None,'start':0,'last':None,'next':0,'points':0,'scans':0,'changes':0,'timeouts':0,'point_due':None,'worker_gen':0}
+    logs=[]; status=tk.StringVar(value='停止中'); interval=tk.StringVar(value='0.8')
+    bar=ttk.Frame(root,padding=8); bar.pack(fill='x')
+    body=ttk.Frame(root,padding=(8,0,8,8)); body.pack(fill='both',expand=True)
+    text=tk.Text(body,wrap='none',font=('Consolas',10),state='disabled'); sy=ttk.Scrollbar(body,command=text.yview); sx=ttk.Scrollbar(body,orient='horizontal',command=text.xview); text.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
+    sy.pack(side='right',fill='y'); sx.pack(side='bottom',fill='x'); text.pack(fill='both',expand=True)
+    def log(s):
+        ts=time.monotonic()-state['start'] if state['start'] else 0
+        line=f'[{ts:7.2f}s] {s}\n'; logs.append(line); text.configure(state='normal'); text.insert('end',line); text.see('end'); text.configure(state='disabled')
+    def kill():
+        p=state['proc']; state['proc']=None; state['pending']=None
+        if p:
+            try: p.kill(); p.wait(timeout=.4)
+            except Exception: pass
+            for f in (p.stdin,p.stdout):
+                try: f.close()
+                except Exception: pass
+    def spawn():
+        q=queue.Queue(); state['q']=q
+        p=subprocess.Popen([sys.executable,os.path.abspath(__file__),'--worker'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding='utf-8',bufsize=1,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        state['proc']=p; state['pending']=('init',time.monotonic()); state['worker_gen']+=1
+        def reader():
+            try:
+                for l in p.stdout:
+                    try: q.put(json.loads(l))
+                    except Exception: q.put({'error':'PROTOCOL'})
+            except Exception: pass
+            finally: q.put({'eof':True})
+        threading.Thread(target=reader,daemon=True).start()
+    def start():
+        if state['running']: return
+        if os.name!='nt': messagebox.showerror('環境','Windows専用です'); return
+        try: val=float(interval.get()); assert .3<=val<=5
+        except Exception: messagebox.showerror('設定','間隔は0.3〜5秒'); return
+        logs.clear(); text.configure(state='normal'); text.delete('1.0','end'); text.configure(state='disabled')
+        state.update(running=True,start=time.monotonic(),last=None,scans=0,changes=0,timeouts=0,points=0,point_due=None,worker_gen=0,next=0,interval=val)
+        log('START v'+VERSION+' / read-only / anonymized / interval='+str(val)); status.set('監視開始中')
+        try: spawn()
+        except Exception as e: log('START_ERROR '+type(e).__name__); stop()
+    def stop():
+        if not state['running']: return
+        state['running']=False; state['point_due']=None; kill(); log(f"STOP scans={state['scans']} changes={state['changes']} point={state['points']} timeout={state['timeouts']}"); status.set('停止中')
+    def mark(tag):
+        if state['running']: log('MARK '+tag)
+    def point():
+        if state['running']: state['point_due']=time.monotonic()+3; log('POINT scheduled +3s'); status.set('3秒以内にカーソルを対象へ')
+    def copy(): root.clipboard_clear(); root.clipboard_append(''.join(logs)); status.set('匿名ログをコピーしました')
+    def save():
+        path=filedialog.asksaveasfilename(defaultextension='.txt',filetypes=[('Text','*.txt')],initialfile='DrawingUIInspector_log.txt')
+        if path:
+            try:
+                with open(path,'w',encoding='utf-8-sig') as f: f.writelines(logs)
+                status.set('匿名ログを保存しました')
+            except OSError: messagebox.showerror('保存','保存できませんでした')
+    def tick():
+        try:
+            if state['running']:
+                q=state['q']; now=time.monotonic()
+                if q:
+                    while True:
+                        try: d=q.get_nowait()
+                        except queue.Empty: break
+                        state['pending']=None
+                        if 'ready' in d: log('UIA_READY'); status.set('監視中')
+                        elif 'snapshot' in d:
+                            state['scans']+=1; s=format_snapshot(d['snapshot'])
+                            if s!=state['last']: log('CHANGE\n'+s); state['last']=s; state['changes']+=1
+                            state['next']=now+state['interval']; status.set('監視中 / '+str(state['scans'])+'回')
+                        elif 'point' in d:
+                            state['points']+=1; e=d['point']; log('POINT '+json.dumps(e,ensure_ascii=True)); status.set('カーソル直下取得完了')
+                        else:
+                            log('WORKER_ERROR '+str(d.get('fatal',d.get('error','EOF')))); stop(); break
+                if state['running'] and state['pending'] and now-state['pending'][1]>12:
+                    state['timeouts']+=1; log('TIMEOUT '+state['pending'][0]+' / observation gap'); kill()
+                    if state['timeouts']>=3: stop()
+                    else: state['last']=None; spawn()
+                if state['running'] and not state['pending'] and state['proc']:
+                    due=state['point_due']; cmd=None
+                    if due is not None and now>=due: cmd='point'; state['point_due']=None
+                    elif due is None and now>=state['next']: cmd='scan'
+                    if cmd:
+                        state['proc'].stdin.write(cmd+'\n'); state['proc'].stdin.flush(); state['pending']=(cmd,now)
+        except Exception as e: log('MONITOR_ERROR '+type(e).__name__); stop()
+        root.after(100,tick)
+    for title,fn in [('監視開始',start),('停止',stop),('元リンク操作',lambda:mark('LINK')),('PDF表示済',lambda:mark('PDF_VISIBLE')),('保存ダイアログ',lambda:mark('SAVE_DIALOG')),('3秒後に要素取得',point)]: ttk.Button(bar,text=title,command=fn).pack(side='left',padx=2)
+    b2=ttk.Frame(root,padding=(8,0,8,6)); b2.pack(fill='x',before=body)
+    ttk.Label(b2,text='監視間隔(秒)').pack(side='left'); ttk.Entry(b2,width=5,textvariable=interval).pack(side='left',padx=4)
+    ttk.Button(b2,text='ログコピー',command=copy).pack(side='left',padx=4); ttk.Button(b2,text='TXT保存',command=save).pack(side='left'); ttk.Label(b2,textvariable=status).pack(side='right')
+    ttk.Label(root,text='監視のみ。URL・図番・ファイル名は出力しません。MIN=最小化 / BACK=背面 / FRONT=前面',padding=6).pack(side='bottom',fill='x')
+    def close(): stop(); root.destroy()
+    root.protocol('WM_DELETE_WINDOW',close); root.after(100,tick); root.mainloop()
+
+if __name__=='__main__':
+    if '--worker' in sys.argv: worker()
+    else: gui()
