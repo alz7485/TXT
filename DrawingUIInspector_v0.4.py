@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Drawing UI Inspector 0.3 — Windows, Python 3.11+, standard library only.
+"""Drawing UI Inspector 0.4 — Windows, Python 3.11+, standard library only.
 Read-only local observation. No URLs, file paths, raw UI labels or screen capture in output.
 """
 import sys, os, time, json, threading, queue, subprocess, hashlib, secrets, re
 from collections import Counter
-VERSION = '0.3'
+VERSION = '0.4'
 TYPES = {50000:'Button',50005:'Hyperlink',50018:'Tab',50019:'TabItem',50021:'ToolBar',50025:'Custom',50030:'Document',50032:'Window',50033:'Pane',50035:'HeaderItem',50011:'MenuItem',50004:'Edit'}
 SCAN_TYPES = (50019,50030,50021,50000,50031,50011)
 TYPES.update({50001:'Calendar',50002:'CheckBox',50003:'ComboBox',50006:'Image',50007:'ListItem',50008:'List',50009:'Menu',50010:'MenuBar',50012:'ProgressBar',50013:'RadioButton',50014:'ScrollBar',50015:'Slider',50016:'Spinner',50017:'StatusBar',50020:'Text',50022:'ToolTip',50023:'Tree',50024:'TreeItem',50026:'Group',50027:'Thumb',50028:'DataGrid',50029:'DataItem',50031:'SplitButton',50034:'Header',50036:'Table',50037:'TitleBar',50038:'Separator'})
@@ -24,6 +24,7 @@ def process_kind(name):
     if name in ('acrord32.exe','acrobat.exe','acrocef.exe','rdrcef.exe'): return 'PDF'
     if name in ('wfica32.exe','wfica64.exe','wfcrun32.exe','cdviewer.exe','receiver.exe','selfservice.exe','ctxgfx.exe'): return 'CITRIX'
     if name in ('mstsc.exe','msrdc.exe'): return 'REMOTE'
+    if name in ('python.exe','pythonw.exe'): return 'PYTHON'
     if name == 'unknown': return 'UNKNOWN'
     return 'OTHER'
 
@@ -58,7 +59,7 @@ class WinProbe:
         from ctypes import wintypes as w
         import uuid
         self.c,self.w=c,w; self.uuid=uuid; self.anon=Anon(); self.p=c.c_void_p; self.i=c.c_int32
-        self.u=c.WinDLL('user32'); self.k=c.WinDLL('kernel32'); self.o=c.OleDLL('ole32'); self.a=c.WinDLL('oleaut32')
+        self.u=c.WinDLL('user32'); self.k=c.WinDLL('kernel32'); self.o=c.WinDLL('ole32'); self.a=c.WinDLL('oleaut32')
         self.cb=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
         def bind(d,n,r,*a):
             f=getattr(d,n); f.restype=r; f.argtypes=list(a); return f
@@ -100,6 +101,8 @@ class WinProbe:
             if not self.conditions[typ]: raise RuntimeError('UIA_CONDITION')
         self.proc_cache={}
         self.target=None
+        self.gui_pid=os.getppid()
+        self.listed={}
         self.known_related=set()
         self.baseline=set()
         self.walker=self.out(self.auto,16)
@@ -163,20 +166,43 @@ class WinProbe:
         pid=self.pid(h)
         return {'exe':self.proc(pid),'class':self.winstr(h,'GetClassNameW'),
                 'session':self.session(pid),'tool_session':self.session(os.getpid())}
-    def target_from_point(self):
-        self.proc_cache.clear(); pt=self.w.POINT()
-        if not self.u.GetCursorPos(self.c.byref(pt)): return {'error':'NO_CURSOR'}
-        h=self.u.WindowFromPoint(pt); root=self.u.GetAncestor(h,2) if h else None
-        root=root or h
-        if not root or self.pid(root) in (os.getpid(),os.getppid()): return {'error':'SELECT_OTHER_WINDOW'}
-        self.target=(root,self.pid(root)); self.known_related=set(); self.baseline=set()
+    def own(self,h):
+        return self.pid(h) in (os.getpid(),self.gui_pid)
+    def window_list(self):
+        self.proc_cache.clear(); self.listed={}; rows=[]
+        @self.cb
+        def cb(h,_):
+            if not self.u.IsWindowVisible(h) or self.own(h): return True
+            pid=self.pid(h); key=self.anon.token((h,pid)); self.listed[key]=(h,pid)
+            rows.append({'key':key,'pid':pid,'title':self.winstr(h,'GetWindowTextW'),
+                         **self.local_meta(h),'minimized':bool(self.u.IsIconic(h))})
+            return True
+        self.u.EnumWindows(cb,0)
+        rows.sort(key=lambda r:(r['exe'] not in ('msedge.exe','iexplore.exe','acrord32.exe','acrobat.exe'),not bool(r['title']),r['exe']))
+        return rows
+    def register(self,root,hit=None,expected_pid=None):
+        if not root or not self.u.IsWindow(root) or self.own(root): return {'error':'SELECT_OTHER_WINDOW'}
+        pid=self.pid(root)
+        if not pid or (expected_pid is not None and pid!=expected_pid): return {'error':'WINDOW_CHANGED'}
+        hit=hit or root
+        self.target=(root,pid); self.known_related=set(); self.baseline=set()
         @self.cb
         def cb(w,_):
             self.baseline.add(w); return True
         self.u.EnumWindows(cb,0)
-        return {'target':self.anon.token(root),'hit':self.metadata(h),'root':self.metadata(root),
-                'same_session':self.session(self.pid(root))==self.session(os.getpid()) if self.session(self.pid(root)) is not None and self.session(os.getpid()) is not None else None,
-                'local_only':{'hit':self.local_meta(h),'root':self.local_meta(root)}}
+        return {'target':self.anon.token(root),'hit':self.metadata(hit),'root':self.metadata(root),
+                'same_session':self.session(pid)==self.session(os.getpid()) if self.session(pid) is not None and self.session(os.getpid()) is not None else None,
+                'local_only':{'hit':self.local_meta(hit),'root':self.local_meta(root)}}
+    def target_from_list(self,key):
+        self.proc_cache.clear(); selected=self.listed.get(key)
+        if not selected: return {'error':'LIST_EXPIRED'}
+        return self.register(selected[0],expected_pid=selected[1])
+    def target_from_point(self):
+        self.proc_cache.clear(); pt=self.w.POINT()
+        if not self.u.GetCursorPos(self.c.byref(pt)): return {'error':'NO_CURSOR'}
+        h=self.u.WindowFromPoint(pt); root=self.u.GetAncestor(h,2) if h else None
+        if not h or self.own(h): return {'error':'SELECT_OTHER_WINDOW'}
+        return self.register(root or h,h)
     def native_children(self,h):
         counts=Counter(); kinds=Counter(); total=0
         @self.cb
@@ -299,6 +325,7 @@ class WinProbe:
         self.proc_cache.clear()
         pt=self.w.POINT(); self.u.GetCursorPos(self.c.byref(pt))
         hwnd=self.u.WindowFromPoint(pt); root=self.u.GetAncestor(hwnd,2) if hwnd else None
+        if not hwnd or self.own(hwnd) or self.own(root or hwnd): return {'error':'SELECT_OTHER_WINDOW'}
         meta={'hit':self.metadata(hwnd),'root':self.metadata(root or hwnd),'local_only':{'hit':self.local_meta(hwnd),'root':self.local_meta(root or hwnd)}}
         e=self.out(self.auto,7,(self.w.POINT,),(pt,))
         if not e: return {**meta,'error':'NO_ELEMENT'}
@@ -323,6 +350,8 @@ def worker():
             cmd=line.strip()
             if cmd=='point': send({'point':p.point()})
             elif cmd=='target': send({'target':p.target_from_point()})
+            elif cmd=='list': send({'window_list':p.window_list()})
+            elif cmd.startswith('select '): send({'target':p.target_from_list(cmd[7:])})
             elif cmd=='deep': send({'deep':p.deep()})
             elif cmd=='native':
                 _,inventory=p.windows(); send({'native':inventory})
@@ -350,8 +379,8 @@ def format_snapshot(rows,inventory=None):
 def gui():
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    root=tk.Tk(); root.title('Drawing UI Inspector v'+VERSION); root.geometry('960x600'); root.minsize(640,400)
-    state={'proc':None,'q':None,'running':False,'pending':None,'start':0,'last':None,'next':0,'points':0,'scans':0,'changes':0,'timeouts':0,'point_due':None,'worker_gen':0,'native_due':False,'target_due':None,'deep_due':False,'target_set':False,'local_only':{}}
+    root=tk.Tk(); root.title('Drawing UI Inspector v'+VERSION); root.geometry('1080x600'); root.minsize(640,400)
+    state={'proc':None,'q':None,'running':False,'pending':None,'start':0,'last':None,'next':0,'points':0,'scans':0,'changes':0,'timeouts':0,'point_due':None,'worker_gen':0,'native_due':False,'target_due':None,'deep_due':False,'target_set':False,'local_only':{},'point_local':{},'list_due':False,'select_key':None,'hidden':False,'picker':None}
     logs=[]; status=tk.StringVar(value='停止中'); interval=tk.StringVar(value='0.8')
     bar=ttk.Frame(root,padding=8); bar.pack(fill='x')
     body=ttk.Frame(root,padding=(8,0,8,8)); body.pack(fill='both',expand=True)
@@ -386,29 +415,64 @@ def gui():
         try: val=float(interval.get()); assert .3<=val<=5
         except Exception: messagebox.showerror('設定','間隔は0.3〜5秒'); return
         logs.clear(); text.configure(state='normal'); text.delete('1.0','end'); text.configure(state='disabled')
-        state.update(running=True,start=time.monotonic(),last=None,scans=0,changes=0,timeouts=0,points=0,point_due=None,worker_gen=0,next=0,interval=val,native_due=True,target_due=None,deep_due=False,target_set=False,local_only={})
+        state.update(running=True,start=time.monotonic(),last=None,scans=0,changes=0,timeouts=0,points=0,point_due=None,worker_gen=0,next=0,interval=val,native_due=True,target_due=None,deep_due=False,target_set=False,local_only={},point_local={},list_due=False,select_key=None,hidden=False,picker=None)
         log('START v'+VERSION+' / read-only / anonymized / interval='+str(val)); status.set('監視開始中')
         try: spawn()
         except Exception as e: log('START_ERROR '+type(e).__name__); stop()
+    def restore():
+        if state['hidden']:
+            state['hidden']=False; root.deiconify()
     def stop():
         if not state['running']: return
+        restore()
+        if state['picker'] is not None:
+            state['picker'].destroy(); state['picker']=None
         state['running']=False; state['point_due']=None; state['target_due']=None; state['deep_due']=False; kill(); log(f"STOP scans={state['scans']} changes={state['changes']} point={state['points']} timeout={state['timeouts']}"); status.set('停止中')
     def mark(tag):
         if state['running']: log('MARK '+tag)
-    def point():
-        if state['running']: state['point_due']=time.monotonic()+3; log('POINT scheduled +3s'); status.set('3秒以内にカーソルを対象へ')
-    def select_target():
-        if state['running']:
-            state['target_due']=time.monotonic()+5; state['point_due']=None
-            log('TARGET scheduled +5s'); status.set('5秒以内にEdgeの画面へカーソルを移動')
+    def hide_for_capture(kind,delay):
+        if not state['running'] or state['hidden'] or state['picker'] is not None: return
+        state['target_due']=None; state['point_due']=None
+        state[kind+'_due']=time.monotonic()+delay
+        state['hidden']=True
+        log(kind.upper()+' scheduled +'+str(delay)+'s / inspector hidden')
+        root.withdraw()
+    def point(): hide_for_capture('point',3)
+    def select_target(): hide_for_capture('target',5)
+    def request_list():
+        if not state['running']: status.set('先に監視開始を押してください'); return
+        if not state['hidden'] and state['picker'] is None: state['list_due']=True; status.set('一覧取得待ち')
+    def show_picker(rows):
+        win=tk.Toplevel(root); state['picker']=win; win.title('監視対象を選択（社内表示のみ）'); win.geometry('850x400'); win.transient(root)
+        ttk.Label(win,text='Edgeのウィンドウを選択してください。実名・タイトルはログに含めません。').pack(anchor='w',padx=8,pady=8)
+        frame=ttk.Frame(win); frame.pack(fill='both',expand=True,padx=8)
+        tree=ttk.Treeview(frame,columns=('exe','title','class','session'),show='headings',selectmode='browse')
+        for col,txt,width in [('exe','プロセス',130),('title','タイトル',390),('class','クラス',180),('session','セッション',90)]:
+            tree.heading(col,text=txt); tree.column(col,width=width)
+        scroll=ttk.Scrollbar(frame,command=tree.yview); tree.configure(yscrollcommand=scroll.set); scroll.pack(side='right',fill='y'); tree.pack(fill='both',expand=True)
+        for row in rows:
+            tree.insert('','end',iid=row['key'],values=(row['exe'],('[最小化] ' if row['minimized'] else '')+row['title'],row['class'],row['session']))
+        def dismiss():
+            state['picker']=None; win.destroy()
+        def choose(event=None):
+            sel=tree.selection()
+            if not sel: return
+            state['select_key']=sel[0]; dismiss()
+        def refresh(): dismiss(); request_list()
+        buttons=ttk.Frame(win,padding=8); buttons.pack(fill='x')
+        ttk.Button(buttons,text='選択した対象を登録',command=choose).pack(side='left')
+        ttk.Button(buttons,text='更新',command=refresh).pack(side='left',padx=6)
+        ttk.Button(buttons,text='キャンセル',command=dismiss).pack(side='right')
+        tree.bind('<Double-1>',choose); win.protocol('WM_DELETE_WINDOW',dismiss)
+        if rows: tree.selection_set(rows[0]['key'])
     def deep():
         if state['running'] and state['target_set']:
             state['deep_due']=True; log('DEEP scheduled'); status.set('詳細調査待ち')
         else: status.set('先に監視対象を指定してください')
     def show_local():
-        d=state['local_only']
+        d=state['local_only'] or state['point_local']
         if not d: status.set('対象指定または要素取得を先に実行'); return
-        lines=['社内画面表示専用（匿名ログには出力しません）']
+        lines=['社内画面表示専用（匿名ログには出力しません）', '登録対象の情報を優先表示（要素取得で上書きしません）']
         for k,v in d.items():
             lines.append(k+': '+str(v.get('exe','?'))+' / '+str(v.get('class','?'))+' / session='+str(v.get('session'))+' / tool_session='+str(v.get('tool_session')))
         messagebox.showinfo('ローカル識別情報','\n'.join(lines))
@@ -438,18 +502,23 @@ def gui():
                             state['next']=now+state['interval']; status.set('監視中 / '+str(state['scans'])+'回')
                         elif 'native' in d:
                             inv=d['native']; log('NATIVE '+json.dumps(inv,ensure_ascii=True,sort_keys=True)); status.set('ウィンドウ検出完了')
+                        elif 'window_list' in d:
+                            log('WINDOW_LIST count='+str(len(d['window_list']))); show_picker(d['window_list'])
                         elif 'target' in d:
-                            e=d['target']; state['local_only']=e.pop('local_only',{}); state['target_set']=state['target_set'] or 'target' in e
+                            restore(); e=d['target']; local=e.pop('local_only',{})
+                            if 'target' in e: state['local_only']=local
+                            state['target_set']=state['target_set'] or 'target' in e
                             state['last']=None; log('TARGET '+json.dumps(e,ensure_ascii=True)); status.set('監視対象登録完了' if 'target' in e else '対象指定失敗（既存対象は維持）')
                         elif 'deep' in d:
                             e=d['deep']; log('DEEP '+json.dumps({k:v for k,v in e.items() if k!='elements'},ensure_ascii=True))
                             for item in e.get('elements',[]): log('ELEMENT '+json.dumps(item,ensure_ascii=True))
                             status.set('詳細調査完了')
                         elif 'point' in d:
-                            state['points']+=1; e=d['point']; state['local_only']=e.pop('local_only',{}); log('POINT '+json.dumps(e,ensure_ascii=True)); status.set('カーソル直下取得完了')
+                            restore(); state['points']+=1; e=d['point']; state['point_local']=e.pop('local_only',{}); log('POINT '+json.dumps(e,ensure_ascii=True)); status.set('カーソル直下取得完了')
                         else:
                             log('WORKER_ERROR '+str(d.get('fatal',d.get('error','EOF')))); stop(); break
                 if state['running'] and state['pending'] and now-state['pending'][1]>(25 if state['pending'][0]=='deep' else 12):
+                    restore(); state['target_due']=None; state['point_due']=None
                     state['timeouts']+=1; log('TIMEOUT '+state['pending'][0]+' / observation gap'); kill()
                     if state['target_set'] or state['timeouts']>=3: log('対象指定の保持不可 / 再度監視開始・対象指定してください'); stop()
                     else: state['last']=None; spawn()
@@ -457,7 +526,11 @@ def gui():
                     td=state['target_due']; due=state['point_due']; cmd=None
                     if td is not None:
                         if now>=td: cmd='target'; state['target_due']=None
-                    elif due is not None and now>=due: cmd='point'; state['point_due']=None
+                    elif due is not None:
+                        if now>=due: cmd='point'; state['point_due']=None
+                    elif state['select_key'] is not None: cmd='select '+state['select_key']; state['select_key']=None
+                    elif state['list_due']: cmd='list'; state['list_due']=False
+                    elif state['picker'] is not None: pass
                     elif due is None and state['deep_due']: cmd='deep'; state['deep_due']=False
                     elif due is None and state['native_due']: cmd='native'; state['native_due']=False
                     elif due is None and now>=state['next']: cmd='scan'
@@ -465,7 +538,7 @@ def gui():
                         state['proc'].stdin.write(cmd+'\n'); state['proc'].stdin.flush(); state['pending']=(cmd,now)
         except Exception as e: log('MONITOR_ERROR '+type(e).__name__); stop()
         root.after(100,tick)
-    for title,fn in [('監視開始',start),('停止',stop),('5秒後に対象指定',select_target),('元リンク操作',lambda:mark('LINK')),('PDF表示済',lambda:mark('PDF_VISIBLE')),('保存ダイアログ',lambda:mark('SAVE_DIALOG')),('3秒後に要素取得',point)]: ttk.Button(bar,text=title,command=fn).pack(side='left',padx=2)
+    for title,fn in [('監視開始',start),('停止',stop),('一覧から対象指定',request_list),('5秒後に対象指定',select_target),('元リンク操作',lambda:mark('LINK')),('PDF表示済',lambda:mark('PDF_VISIBLE')),('保存ダイアログ',lambda:mark('SAVE_DIALOG')),('3秒後に要素取得',point)]: ttk.Button(bar,text=title,command=fn).pack(side='left',padx=2)
     b2=ttk.Frame(root,padding=(8,0,8,6)); b2.pack(fill='x',before=body)
     ttk.Label(b2,text='監視間隔(秒)').pack(side='left'); ttk.Entry(b2,width=5,textvariable=interval).pack(side='left',padx=4)
     ttk.Button(b2,text='詳細調査',command=deep).pack(side='left',padx=4)
