@@ -8,8 +8,9 @@ from ctypes import wintypes as w
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.14'
+VERSION = '0.15'
 ALLOWED = {'msedge.exe','iexplore.exe','acrord32.exe','acrobat.exe'}
+FOREGROUND_GRACE = 15.0
 KEYS = [(0x11,False),(0x10,False),(0x53,False),(0x53,True),(0x10,True),(0x11,True)]
 
 def key_lparam(scan, up):
@@ -428,7 +429,8 @@ class App:
         self.probe=None; self.conn=None; self.pending=None; self.probe_key=secrets.token_bytes(32); self.ref=None; self.tab_baseline=None; self.tab_previous=None; self.tab_stable=0; self.reported=False; self.last_probe=0; self.ref_due=None
         self.auto=False;self.auto_deadline=0;self.auto_key=None;self.auto_since=0;self.auto_count=0;self.scan_context=None;self.send_context=None
         self.batch=None;self.batch_phase=None;self.batch_prev=None;self.batch_tab=None;self.batch_token=None;self.batch_existing=set();self.batch_saved=None;self.batch_anchor=None;self.batch_return_deadline=0
-        root.title('Drawing UI Inspector v0.14');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
+        self.foreground_lost_at=None
+        root.title('Drawing UI Inspector v0.15');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
         f=ttk.Frame(root,padding=12);f.pack(fill='both',expand=True)
         ttk.Label(f,text='図面連続保存試験（最大5件）',font=('',16,'bold')).pack(anchor='w')
         ttk.Label(f,text='許可されたPDFのみ。専用Edgeウィンドウで前面維持。従来の1件試験も利用可能。',wraplength=750).pack(anchor='w',pady=5)
@@ -450,7 +452,7 @@ class App:
         ttk.Button(row,text='ログTXT保存',command=self.save_log).pack(side='left')
         self.status=tk.StringVar(value='試験保存先を選択してください');ttk.Label(f,textvariable=self.status,wraplength=750).pack(anchor='w',pady=5)
         self.box=tk.Text(f,state='disabled',wrap='word');self.box.pack(fill='both',expand=True)
-        self.log('START v0.14');self.root.after(150,self.probe_tick)
+        self.log('START v0.15');self.root.after(150,self.probe_tick)
     def close(self):
         self.watch=False;self.stop_probe();self.root.destroy()
     def stop_probe(self):
@@ -493,13 +495,44 @@ class App:
             self.stop_probe();self.reset_auto_stability();self.log('PROBE_ERROR '+type(e).__name__)
             if kind=='ref':self.finish('PDF_LEARN_FAILED')
         finally:self.root.after(150,self.probe_tick)
+    def foreground_gate(self,now):
+        # No input while the registered Edge is not foreground. Invalidate any
+        # in-flight observation, even if its context looks identical on return.
+        h=self.target[0];a=self.a;state=a.state(h)
+        phase=str(self.batch_phase) if self.batch is not None else 'single'
+        if state!='FRONT':
+            if self.foreground_lost_at is None:
+                self.foreground_lost_at=now
+                self.scan_context=None;self.send_context=None
+                self.reset_auto_stability();self.tab_stable=0;self.reported=False
+                fg=a.u.GetForegroundWindow()
+                exe=a.exe(fg) if fg else ''
+                category=exe if exe in ALLOWED else ('none' if not fg else 'other')
+                self.log(f'AUTO_WAIT_FOREGROUND phase={phase} state={state} front={category} grace={int(FOREGROUND_GRACE)}s')
+                self.status.set('Edgeの前面復帰を待機中（最大15秒）。別アプリへキーは送信しません。必要なら専用Edgeに戻してください。')
+            if now-self.foreground_lost_at>=FOREGROUND_GRACE:
+                self.abort_auto('FOREGROUND_TIMEOUT phase='+phase)
+            return False
+        if self.foreground_lost_at is not None:
+            elapsed=now-self.foreground_lost_at
+            if elapsed>=FOREGROUND_GRACE:
+                self.abort_auto('FOREGROUND_TIMEOUT phase='+phase);return False
+            self.foreground_lost_at=None
+            # The old scan might have completed during the pause. Its context
+            # stays invalid; probe_step will discard it before any actions.
+            self.scan_context=None;self.send_context=None
+            self.reset_auto_stability();self.tab_stable=0;self.reported=False
+            self.auto_deadline+=elapsed
+            self.log(f'AUTO_FOREGROUND_RETURNED phase={phase} seconds={elapsed:.1f} rescan=1')
+            self.status.set('Edge復帰。状態を再確認中。操作しないでください。')
+            return False
+        return True
     def probe_step(self):
         now=time.monotonic()
         if self.auto and self.watch:
             if not self.target or self.a.ident(self.target[0])!=self.target:
                 self.abort_auto('TARGET_CHANGED');return
-            if self.a.state(self.target[0])!='FRONT':
-                self.abort_auto('FOREGROUND_LOST');return
+            if not self.foreground_gate(now):return
             if now>=self.auto_deadline:
                 self.abort_auto('TIMEOUT'+(' phase='+str(self.batch_phase) if self.batch is not None else ''));return
         if self.pending:
@@ -584,7 +617,7 @@ class App:
     def batch_keys(self,keys):
         a=self.a;h=self.target[0]
         if a.ident(h)!=self.target or a.state(h)!='FRONT' or not a.focused(h) or a.held() or any(a.known_dialog(k) for k in a.windows()):
-            self.abort_auto('BATCH_PRE_KEY_CHECK phase='+str(self.batch_phase));return False
+            self.abort_auto('BATCH_PRE_KEY_CHECK phase='+str(self.batch_phase)+' state='+a.state(h));return False
         n,err=a.inject(keys)
         if n!=len(keys):
             releases=pressed_after(keys,n)
@@ -640,7 +673,7 @@ class App:
             self.later(300,self.next_batch);return
         self.log('BATCH_EDGE_RETURNED')
         self.batch_phase='cleanup';self.batch_prev=None;self.batch_tab=None;self.batch_token=None
-        self.auto=True;self.watch=True;self.busy=False;self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.auto_deadline=time.monotonic()+30;self.last_probe=0
+        self.auto=True;self.watch=True;self.busy=False;self.foreground_lost_at=None;self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.auto_deadline=time.monotonic()+30;self.last_probe=0
         self.monitor()
     def batch_cleanup_scan(self,snap,selected):
         # Close only the selected tab identified immediately before the successful save.
@@ -672,7 +705,7 @@ class App:
     def reset_auto_stability(self):
         self.auto_key=None;self.auto_since=0;self.auto_count=0
     def abort_auto(self,reason):
-        self.auto=False;self.watch=False;self.serial+=1;self.stop_probe();self.reset_auto_stability();self.send_context=None
+        self.auto=False;self.watch=False;self.foreground_lost_at=None;self.serial+=1;self.stop_probe();self.reset_auto_stability();self.send_context=None
         self.finish('AUTO_ABORT '+reason)
     def arm_auto(self):
         if self.busy or self.auto:return
@@ -713,13 +746,13 @@ class App:
                 self.busy=True;self.batch_return_deadline=0;self.status.set(f'{done}/{total} 件保存。Edge復帰を待機中。操作しないでください。');self.later(300,self.next_batch);return
             self.log(f'BATCH_COMPLETE {done}/{total}');self.status.set(f'連続保存完了 {done}/{total} 件。図面とスタンプを確認してください。')
         else:
-            self.log(f"BATCH_STOP saved={self.batch['index']}/{len(self.batch['urls'])}")
-        self.batch=None;self.batch_phase=None;self.batch_token=None;self.batch_saved=None;self.batch_anchor=None;self.batch_return_deadline=0;self.auto=False;self.watch=False;self.stop_probe()
+            self.log(f"BATCH_STOP saved={self.batch['index']}/{len(self.batch['urls'])} phase={self.batch_phase}")
+        self.batch=None;self.batch_phase=None;self.batch_token=None;self.batch_saved=None;self.batch_anchor=None;self.batch_return_deadline=0;self.foreground_lost_at=None;self.auto=False;self.watch=False;self.stop_probe()
     def cancel(self):
         self.serial+=1;self.watch=False;self.auto=False;self.send_context=None;self.target=None;self.ref_due=None;self.stop_probe();self.finish('CANCEL (送信済み操作は取り消しません)')
     def copy(self):self.root.clipboard_clear();self.root.clipboard_append(''.join(self.logs))
     def save_log(self):
-        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v014_log.txt',filetypes=[('Text','*.txt')]);
+        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v015_log.txt',filetypes=[('Text','*.txt')]);
         if p:
             try:Path(p).write_text(''.join(self.logs),encoding='utf-8-sig')
             except OSError:messagebox.showerror('ログ','保存できませんでした')
@@ -748,7 +781,7 @@ class App:
         if self.busy or self.auto:return
         self.begin_watch(False)
     def begin_watch(self,auto):
-        self.auto=auto;self.send_context=None;self.reset_auto_stability()
+        self.auto=auto;self.send_context=None;self.foreground_lost_at=None;self.reset_auto_stability()
         self.watch=False;self.serial+=1;self.stop_probe();self.target=None;self.observed={};self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.busy=True
         self.status.set('5秒以内に元リンクのあるEdgeを前面にしてください');self.later(5000,self.register)
     def register(self):
@@ -910,7 +943,34 @@ def self_test():
     except AssertionError as e:assert 'CHANGED' in str(e)
     else:raise AssertionError('unsafe close accepted')
     assert not sent
-    print('Basic and two-item simulated transition checks passed')
+    # Foreground-loss regression: block actions, discard prior context, restart
+    # stability on return; timeout is terminal. No real Windows input is used.
+    class FocusA:
+        current='BACK'
+        u=SimpleNamespace(GetForegroundWindow=lambda:2)
+        def state(self,h):return self.current
+        def exe(self,h):return 'other-private.exe'
+    app.a=FocusA();app.batch_phase='loading';app.foreground_lost_at=None
+    app.auto_deadline=120;app.scan_context=('old',);app.send_context=('old',)
+    app.tab_stable=5;app.reported=True;app.log=sent.append
+    app.reset_auto_stability=lambda:App.reset_auto_stability(app)
+    app.auto_count=4;app.auto_key=('old',);app.auto_since=1
+    assert not app.foreground_gate(10) and app.foreground_lost_at==10
+    assert app.scan_context is None and app.send_context is None and app.auto_count==0
+    assert app.tab_stable==0 and not app.reported
+    assert not app.foreground_gate(11) and len([x for x in sent if 'AUTO_WAIT_FOREGROUND' in str(x)])==1
+    app.a.current='FRONT'
+    assert not app.foreground_gate(12) and app.foreground_lost_at is None and app.auto_deadline==122
+    assert app.foreground_gate(12.1) and app.scan_context is None
+    app.a.current='MIN';assert not app.foreground_gate(20)
+    try:app.foreground_gate(35)
+    except AssertionError as e:assert 'FOREGROUND_TIMEOUT phase=loading' in str(e)
+    else:raise AssertionError('foreground timeout not enforced')
+    app.a.current='FRONT'
+    try:app.foreground_gate(36)
+    except AssertionError as e:assert 'FOREGROUND_TIMEOUT' in str(e)
+    else:raise AssertionError('late return accepted')
+    print('Basic, two-item transition and foreground pause/return/timeout checks passed')
 
 if __name__=='__main__':
     mp.freeze_support()
