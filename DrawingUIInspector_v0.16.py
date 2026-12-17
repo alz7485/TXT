@@ -8,7 +8,7 @@ from ctypes import wintypes as w
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.15'
+VERSION = '0.16'
 ALLOWED = {'msedge.exe','iexplore.exe','acrord32.exe','acrobat.exe'}
 FOREGROUND_GRACE = 15.0
 KEYS = [(0x11,False),(0x10,False),(0x53,False),(0x53,True),(0x10,True),(0x11,True)]
@@ -373,6 +373,46 @@ class TabProbe:
                     finally:self.release(v)
             finally:self.release(e)
         return result
+    def select_anchor(self,h,key,anchor,saved,expected):
+        # Do not inject keyboard events into the PDF viewer. Only select the
+        # identified browser TabItem through its documented SelectionItem API.
+        if self.u.GetForegroundWindow()!=h or self.u.IsIconic(h):return 'NOT_FRONT'
+        root=self.out(self.auto,6,(self.w.HWND,),(h,))
+        if not root:return 'NO_ROOT'
+        arr=None;chosen=None
+        def token(obj):return hashlib.blake2b(repr(obj).encode('utf-8','replace'),key=key,digest_size=8).hexdigest()
+        try:
+            arr=self.out(root,6,(self.i,self.p),(4,self.conditions[50019]))
+            if not arr:return 'NO_TABS'
+            count=self.number(arr,3)
+            if count is None or not 1<=count<=100:return 'COUNT'
+            rows=[];pid=self.window_pid(h)
+            for i in range(count):
+                e=self.out(arr,4,(self.i,),(i,))
+                if not e:return 'TAB_MISSING'
+                pat=None
+                try:
+                    rt=self.runtime(e)
+                    if rt is None or self.number(e,20)!=pid:return 'TAB_ID_OR_PID'
+                    pair=(token(rt),token(self.string(e,23)))
+                    pat=self.out(e,16,(self.i,),(10010,))
+                    if not pat:return 'NO_SELECTION_PATTERN'
+                    selected=self.number(pat,6)
+                    if selected not in (0,1):return 'SELECTION_UNKNOWN'
+                    rows.append((pair,selected))
+                    if pair==anchor:
+                        if chosen:return 'DUPLICATE_ANCHOR'
+                        if self.number(e,28)!=1:return 'ANCHOR_DISABLED'
+                        chosen=pat;pat=None
+                finally:self.release(pat);self.release(e)
+            if len(rows)!=len(expected) or {r[0][0] for r in rows}!=set(expected):return 'TAB_SET_CHANGED'
+            if tuple(r[0] for r in rows if r[1]==1)!=(saved,):return 'SAVED_SELECTION_CHANGED'
+            if not chosen:return 'ANCHOR_MISSING'
+            if self.u.GetForegroundWindow()!=h or self.u.IsIconic(h):return 'NOT_FRONT'
+            hr=self.call(chosen,3,(),())  # IUIAutomationSelectionItemPattern::Select
+            return 'OK' if hr>=0 else 'SELECT_HRESULT_FAILED'
+        finally:self.release(chosen);self.release(arr);self.release(root)
+
     def window_pid(self,h):
         p=self.w.DWORD();self.u.GetWindowThreadProcessId(h,self.c.byref(p));return p.value
 
@@ -383,8 +423,12 @@ def probe_worker(conn,key):
             h=conn.recv()
             if h is None:break
             try:
-                handle,address=h if isinstance(h,tuple) else (h,False)
-                conn.send(('ok',probe.scan(handle,key,address)))
+                if isinstance(h,tuple) and len(h)==5 and h[0]=='select_anchor':
+                    _,handle,anchor,saved,expected=h
+                    conn.send(('selection',probe.select_anchor(handle,key,anchor,saved,expected)))
+                else:
+                    handle,address=h if isinstance(h,tuple) else (h,False)
+                    conn.send(('ok',probe.scan(handle,key,address)))
             except Exception as e:conn.send(('error',type(e).__name__))
     except (EOFError,OSError):pass
     except Exception as e:
@@ -430,7 +474,7 @@ class App:
         self.auto=False;self.auto_deadline=0;self.auto_key=None;self.auto_since=0;self.auto_count=0;self.scan_context=None;self.send_context=None
         self.batch=None;self.batch_phase=None;self.batch_prev=None;self.batch_tab=None;self.batch_token=None;self.batch_existing=set();self.batch_saved=None;self.batch_anchor=None;self.batch_return_deadline=0
         self.foreground_lost_at=None
-        root.title('Drawing UI Inspector v0.15');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
+        root.title('Drawing UI Inspector v0.16');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
         f=ttk.Frame(root,padding=12);f.pack(fill='both',expand=True)
         ttk.Label(f,text='図面連続保存試験（最大5件）',font=('',16,'bold')).pack(anchor='w')
         ttk.Label(f,text='許可されたPDFのみ。専用Edgeウィンドウで前面維持。従来の1件試験も利用可能。',wraplength=750).pack(anchor='w',pady=5)
@@ -452,7 +496,7 @@ class App:
         ttk.Button(row,text='ログTXT保存',command=self.save_log).pack(side='left')
         self.status=tk.StringVar(value='試験保存先を選択してください');ttk.Label(f,textvariable=self.status,wraplength=750).pack(anchor='w',pady=5)
         self.box=tk.Text(f,state='disabled',wrap='word');self.box.pack(fill='both',expand=True)
-        self.log('START v0.15');self.root.after(150,self.probe_tick)
+        self.log('START v0.16');self.root.after(150,self.probe_tick)
     def close(self):
         self.watch=False;self.stop_probe();self.root.destroy()
     def stop_probe(self):
@@ -476,7 +520,7 @@ class App:
                 except Exception:parent.close();child.close();raise
                 child.close();self.conn=parent;self.probe=proc
             self.scan_context=self.context(h) if self.auto and kind=='watch' else None
-            self.conn.send((int(h),bool(self.batch is not None and self.batch_phase in ('address','typed','cleanup_address'))));self.pending=(kind,time.monotonic(),self.a.ident(h))
+            self.conn.send((int(h),bool(self.batch is not None and self.batch_phase in ('address','typed'))));self.pending=(kind,time.monotonic(),self.a.ident(h))
         except Exception as e:
             self.log('PROBE_ERROR '+type(e).__name__);self.stop_probe();self.reset_auto_stability()
             if kind=='ref':self.finish('PDF_LEARN_FAILED')
@@ -543,6 +587,10 @@ class App:
                     self.log('PROBE_DISCARDED TARGET_OR_STATE_CHANGED');self.tab_stable=0;self.reset_auto_stability()
                     if kind=='ref':self.finish('PDF_LEARN_FAILED TARGET_CHANGED')
                     return
+                if kind=='select_anchor':
+                    if typ!='selection' or data!='OK':
+                        self.abort_auto('BATCH_ANCHOR_SELECT_FAILED '+(str(data) if typ=='selection' else 'PROBE_ERROR'));return
+                    self.log('BATCH_ANCHOR_SELECT_ACCEPTED');return
                 if typ!='ok':
                     self.log('PROBE_ERROR '+str(data));self.stop_probe();self.tab_stable=0;self.reset_auto_stability()
                     if kind=='ref':self.finish('PDF_LEARN_FAILED')
@@ -551,6 +599,8 @@ class App:
                     self.reset_auto_stability();self.log('AUTO_SCAN_DISCARDED CONTEXT_CHANGED'+(' phase='+str(self.batch_phase) if self.batch is not None else ''));return
                 self.accept_scan(kind,data);return
             if now-started>6:
+                if kind=='select_anchor':
+                    self.abort_auto('BATCH_ANCHOR_SELECT_TIMEOUT');return
                 self.log('PROBE_TIMEOUT restart_on_next_scan');self.stop_probe();self.tab_stable=0;self.reset_auto_stability();self.last_probe=now
                 if kind=='ref':self.finish('PDF_LEARN_FAILED TIMEOUT')
             return
@@ -607,7 +657,7 @@ class App:
         f=ttk.Frame(win,padding=12);f.pack(fill='both',expand=True)
         ttk.Label(f,text='元の図面リンクを1行ずつ（1～5件）。図面の一括保存が許可されていることを確認してください。',wraplength=630).pack(anchor='w')
         box=tk.Text(f,height=7,wrap='none');box.pack(fill='both',expand=True,pady=8)
-        ttk.Label(f,text='専用Edgeウィンドウを用意し、5秒以内に前面にしてください。保存確認済みの専用タブだけを閉じて次に進みます（最後の図面は残します）。処理中は操作しないでください。',wraplength=630).pack(anchor='w')
+        ttk.Label(f,text='専用Edgeウィンドウを用意し、5秒以内に前面にしてください。保存済みタブは残し、元タブに直接切り替えて次に進みます。処理中は操作しないでください。',wraplength=630).pack(anchor='w')
         def start():
             try:urls=parse_links(box.get('1.0','end'))
             except ValueError as e:messagebox.showerror('URL',str(e),parent=win);return
@@ -627,22 +677,23 @@ class App:
     def batch_scan(self,snap,selected):
         if not self.batch or len(selected)!=1:return
         a=self.a;h=self.target[0];phase=self.batch_phase
-        if phase in ('cleanup','cleanup_address','cleanup_closed'):
+        if phase in ('cleanup','anchor_wait'):
             self.batch_cleanup_scan(snap,selected);return
         if phase=='baseline':
-            # Every item starts from the one dedicated anchor tab.
-            if len(snap['tabs'])!=1 or fingerprint(snap)==self.ref:
+            # First item starts from a single tab; later items retain previously saved tabs.
+            if (self.batch['index']==0 and len(snap['tabs'])!=1) or fingerprint(snap)==self.ref:
                 self.abort_auto('BATCH_NEED_ONE_NON_PDF_TAB');return
-            if self.batch['index']>0 and selected[0][0]!=self.batch_anchor:
+            if self.batch['index']>0 and (selected[0]!=self.batch_anchor or {r[0] for r in snap['tabs']}!=self.batch_expected):
                 self.abort_auto('BATCH_ANCHOR_CHANGED_BEFORE_NEXT');return
             self.batch_prev=selected;self.batch_existing={r[0] for r in snap['tabs'] if r[0]}
             if not selected[0][0] or any(not r[0] for r in snap['tabs']):self.abort_auto('BATCH_TAB_ID_MISSING');return
-            if self.batch['index']==0:self.batch_anchor=selected[0][0]
+            if self.batch['index']==0:self.batch_anchor=selected[0]
             self.batch_phase='newtab';self.log(f"BATCH_ITEM {self.batch['index']+1}/{len(self.batch['urls'])} OPEN_TAB")
             if self.batch_keys([(0x11,False),(0x54,False),(0x54,True),(0x11,True)]):self.log('BATCH_NEW_TAB_KEY_SENT')
             return
         if phase=='newtab':
             if not selected[0][0] or selected[0][0] in self.batch_existing or fingerprint(snap)==self.ref or snap['progress']:return
+            if len(snap['tabs'])!=len(self.batch_existing)+1 or {r[0] for r in snap['tabs']}!=self.batch_existing|{selected[0][0]}:return
             self.batch_tab=selected;self.batch_phase='address';self.log('BATCH_NEW_TAB_CONFIRMED');self.status.set('アドレスバーの認識を待機中')
             self.batch_keys([(0x11,False),(0x4c,False),(0x4c,True),(0x11,True)]);return
         if phase in ('address','typed'):
@@ -675,30 +726,32 @@ class App:
         self.batch_phase='cleanup';self.batch_prev=None;self.batch_tab=None;self.batch_token=None
         self.auto=True;self.watch=True;self.busy=False;self.foreground_lost_at=None;self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.auto_deadline=time.monotonic()+30;self.last_probe=0
         self.monitor()
+    def request_anchor(self,expected):
+        a=self.a;h=self.target[0]
+        if a.ident(h)!=self.target or a.state(h)!='FRONT' or a.held() or any(a.known_dialog(k) for k in a.windows()) or self.pending or not self.conn:
+            self.abort_auto('BATCH_ANCHOR_PRECHECK');return
+        try:
+            self.conn.send(('select_anchor',int(h),self.batch_anchor,self.batch_saved[0],tuple(sorted(expected))))
+            self.pending=('select_anchor',time.monotonic(),self.target)
+        except (OSError,EOFError):self.abort_auto('BATCH_ANCHOR_REQUEST_FAILED')
     def batch_cleanup_scan(self,snap,selected):
-        # Close only the selected tab identified immediately before the successful save.
-        # Never close the anchor or another tab, and never close the last tab.
-        phase=self.batch_phase
-        ids=[r[0] for r in snap['tabs']]
-        saved=self.batch_saved
-        anchor=self.batch_anchor
-        if not saved or not anchor or saved[0][0]==anchor or any(not i for i in ids) or len(set(ids))!=len(ids):
+        ids=[r[0] for r in snap['tabs']];saved=self.batch_saved;anchor=self.batch_anchor
+        if not saved or not anchor or saved[0][0] in self.batch_existing or anchor[0] not in self.batch_existing or any(not i for i in ids) or len(set(ids))!=len(ids):
             self.abort_auto('BATCH_CLEANUP_ID_UNVERIFIED');return
-        if phase=='cleanup_closed':
-            if ids==[anchor] and selected[0][0]==anchor:
-                self.log('BATCH_SAVED_TAB_CLOSED ANCHOR_CONFIRMED')
-                self.batch_phase='baseline';self.tab_baseline=None;self.batch_saved=None;self.auto_deadline=time.monotonic()+120;self.reset_auto_stability()
-            elif saved[0][0] not in ids and (anchor not in ids or any(i!=anchor for i in ids)):
-                self.abort_auto('BATCH_CLEANUP_UNEXPECTED_TABS')
+        expected=self.batch_existing|{saved[0][0]}
+        if set(ids)!=expected or anchor not in [(r[0],r[1]) for r in snap['tabs']] or saved[0] not in [(r[0],r[1]) for r in snap['tabs']]:
+            self.abort_auto('BATCH_CLEANUP_TAB_SET_CHANGED');return
+        if self.batch_phase=='anchor_wait':
+            if selected==(anchor,):
+                if fingerprint(snap)==self.ref or snap['progress']:return
+                self.log('BATCH_ANCHOR_CONFIRMED SAVED_TAB_RETAINED')
+                self.batch_expected=expected;self.batch_phase='baseline';self.tab_baseline=None;self.batch_saved=None;self.auto_deadline=time.monotonic()+120;self.reset_auto_stability()
+            elif selected!=saved:self.abort_auto('BATCH_ANCHOR_UNEXPECTED_SELECTION')
             return
-        if len(ids)!=2 or set(ids)!={anchor,saved[0][0]} or selected!=saved:
-            self.abort_auto('BATCH_CLEANUP_SELECTED_OR_ANCHOR_CHANGED');return
-        if phase=='cleanup':
-            self.batch_phase='cleanup_address';self.log('BATCH_CLEANUP_FOCUS_ADDRESS')
-            self.batch_keys([(0x11,False),(0x4c,False),(0x4c,True),(0x11,True)]);return
-        if not snap.get('address_focus'):return
-        self.batch_phase='cleanup_closed';self.log('BATCH_CLOSE_SAVED_TAB')
-        self.batch_keys([(0x11,False),(0x57,False),(0x57,True),(0x11,True)])
+        if selected!=saved:
+            self.abort_auto('BATCH_CLEANUP_SELECTED_CHANGED');return
+        self.batch_phase='anchor_wait';self.log('BATCH_SELECT_ANCHOR_UIA')
+        self.request_anchor(expected)
     def context(self,h):
         a=self.a;focus=a.focused(h)
         return (a.title(h),a.ident(focus),a.state(h))
@@ -752,7 +805,7 @@ class App:
         self.serial+=1;self.watch=False;self.auto=False;self.send_context=None;self.target=None;self.ref_due=None;self.stop_probe();self.finish('CANCEL (送信済み操作は取り消しません)')
     def copy(self):self.root.clipboard_clear();self.root.clipboard_append(''.join(self.logs))
     def save_log(self):
-        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v015_log.txt',filetypes=[('Text','*.txt')]);
+        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v016_log.txt',filetypes=[('Text','*.txt')]);
         if p:
             try:Path(p).write_text(''.join(self.logs),encoding='utf-8-sig')
             except OSError:messagebox.showerror('ログ','保存できませんでした')
@@ -919,30 +972,31 @@ def self_test():
     app=App.__new__(App);app.a=FakeA();app.target=(1,);app.batch={'index':0,'urls':['http://intranet/a']};app.batch_phase='baseline';app.ref=('different',);app.probe_key=b'x'*32;app.status=SimpleNamespace(set=lambda x:None);app.log=lambda x:None;app.batch_keys=lambda keys:True;app.abort_auto=lambda reason:(_ for _ in ()).throw(AssertionError(reason));app.reset_auto_stability=lambda:None
     app.batch_scan(base,selected_tabs(base));assert app.batch_phase=='newtab'
     app.batch_scan(base,selected_tabs(base));assert app.batch_phase=='newtab'
+    other={**other,'tabs':[('a','x',0,0),('b','y',1,0)]}
     app.batch_scan(other,selected_tabs(other));assert app.batch_phase=='address'
     app.batch_scan(other,selected_tabs(other));assert app.batch_phase=='address'
     app.batch_scan({**other,'address_focus':True},selected_tabs(other));assert app.batch_phase=='typed' and app.a.text=='http://intranet/a'
     app.batch_scan({**other,'address_focus':True,'address_value':'wrong'},selected_tabs(other));assert app.batch_phase=='typed'
     app.batch_scan({**other,'address_focus':True,'address_value':app.batch_token},selected_tabs(other));assert app.batch_phase=='loading' and app.tab_baseline==selected_tabs(other)
-    # Two-item transition: the first saved tab is closed only after exact identity and address focus checks.
+    # Two-item transition: select the original tab without Ctrl+L or Ctrl+W.
     anchor={**base,'tabs':[('a','x',0,0),('b','y',1,0)]}
-    app.batch['index']=1;app.batch['urls'].append('http://intranet/b');app.batch_saved=(('b','y'),);app.batch_anchor='a';app.batch_phase='cleanup';app.tab_baseline=None
-    sent=[];app.batch_keys=lambda keys:sent.append(keys) or True
-    app.batch_cleanup_scan(anchor,selected_tabs(anchor));assert app.batch_phase=='cleanup_address' and sent[-1][1]==(0x4c,False)
-    app.batch_cleanup_scan(anchor,selected_tabs(anchor));assert len(sent)==1
-    app.batch_cleanup_scan({**anchor,'address_focus':True},selected_tabs(anchor));assert app.batch_phase=='cleanup_closed' and sent[-1][1]==(0x57,False)
-    app.batch_cleanup_scan(anchor,selected_tabs(anchor));assert app.batch_phase=='cleanup_closed'
-    app.batch_cleanup_scan(base,selected_tabs(base));assert app.batch_phase=='baseline' and app.batch_saved is None
-    app.batch_scan(base,selected_tabs(base));assert app.batch_phase=='newtab'
-    app.batch_scan(other,selected_tabs(other));assert app.batch_phase=='address'
-    app.batch_scan({**other,'address_focus':True},selected_tabs(other));assert app.a.text=='http://intranet/b'
-    app.batch_scan({**other,'address_focus':True,'address_value':app.batch_token},selected_tabs(other));assert app.batch_phase=='loading'
-    # Refuse to close if the saved tab or anchor cannot be verified.
-    app.batch_phase='cleanup';app.batch_saved=(('b','y'),);app.batch_anchor='a';sent.clear()
+    anchor_selected={**base,'tabs':[('a','x',1,0),('b','y',0,0)]}
+    third={**base,'tabs':[('a','x',0,0),('b','y',0,0),('c','z',1,0)]}
+    app.batch['index']=1;app.batch['urls'].append('http://intranet/b');app.batch_saved=(('b','y'),);app.batch_anchor=('a','x');app.batch_phase='cleanup';app.tab_baseline=None;app.batch_existing={'a'}
+    sent=[];requests=[];app.batch_keys=lambda keys:sent.append(keys) or True;app.request_anchor=lambda expected:requests.append(expected)
+    app.batch_cleanup_scan(anchor,selected_tabs(anchor));assert app.batch_phase=='anchor_wait' and requests==[{'a','b'}] and not sent
+    app.batch_cleanup_scan(anchor,selected_tabs(anchor));assert len(requests)==1
+    app.batch_cleanup_scan(anchor_selected,selected_tabs(anchor_selected));assert app.batch_phase=='baseline' and app.batch_saved is None
+    app.batch_scan(anchor_selected,selected_tabs(anchor_selected));assert app.batch_phase=='newtab'
+    app.batch_scan(third,selected_tabs(third));assert app.batch_phase=='address'
+    app.batch_scan({**third,'address_focus':True},selected_tabs(third));assert app.a.text=='http://intranet/b'
+    app.batch_scan({**third,'address_focus':True,'address_value':app.batch_token},selected_tabs(third));assert app.batch_phase=='loading'
+    # Refuse to select if the saved tab or anchor cannot be verified.
+    app.batch_phase='cleanup';app.batch_saved=(('c','z'),);app.batch_anchor=('a','x');sent.clear();requests.clear()
     try:app.batch_cleanup_scan(base,selected_tabs(base))
     except AssertionError as e:assert 'CHANGED' in str(e)
-    else:raise AssertionError('unsafe close accepted')
-    assert not sent
+    else:raise AssertionError('unsafe selection accepted')
+    assert not sent and not requests
     # Foreground-loss regression: block actions, discard prior context, restart
     # stability on return; timeout is terminal. No real Windows input is used.
     class FocusA:
