@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-社内図面PDF 直接取得プローブ GUI v0.4 (研究用・ExLauncherとは別系統)
+社内図面PDF 直接取得プローブ GUI v0.5 (研究用・ExLauncherとは別系統)
 
 目的:
   元の図面URLから、Edge/IEモードと同じ WinINet スタックで
@@ -13,6 +13,7 @@
   - ログにはURLの値・クエリ名/値・Cookie名/値・hidden値・本文を出さない。
     ホストは host1/host2... に置換し、パスは段数と拡張子だけ残す。
   - HTMLフォーム送信は hidden のみ対応（有効な非hidden入力は停止）。
+  - JS_DIAG/TEXT_DIAG はインラインコードの静的な件数のみ。外部JSの取得・実行はしない。
   - HTMLフォーム送信・JS遷移先への移動は、内容を伏せた表示で
     ユーザーが y と答えた場合だけ行う。password/file入力があれば停止。
   - PDFは --save 指定時だけ全量読み取り保存する(上書き禁止)。
@@ -21,8 +22,8 @@
     WinINetの通常の統合認証・Cookie処理に任せる。
 
 使い方(Windows / Edgeと同じCitrixセッション):
-  GUI: python PdfDirectProbe_GUI_v0.4.py
-  CLI: python PdfDirectProbe_GUI_v0.4.py --save probe1.pdf --log probe1.log
+  GUI: python PdfDirectProbe_GUI_v0.5.py
+  CLI: python PdfDirectProbe_GUI_v0.5.py --save probe1.pdf --log probe1.log
   -> URL貼り付けを求められる(画面には表示されない)
 
 終了コード: 0=PDF保存成功 / 2=PDF検出だが未保存 / 3=途中で停止 / 4=エラー
@@ -43,7 +44,7 @@ MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_PDF_BYTES = 200 * 1024 * 1024
 
 UA_IE11 = ("Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko")
-UA_PROBE = "ExLauncher-PDF-Probe/0.4"
+UA_PROBE = "ExLauncher-PDF-Probe/0.5"
 
 
 # ---------------------------------------------------------------- redaction
@@ -140,12 +141,14 @@ class _Sniffer(html.parser.HTMLParser):
         self.onload_handlers = 0
         self.event_submit_handlers = 0
         self.buttons = 0
+        self.inline_handlers = []
         self._select = None      # {name, multiple, disabled, options:[(value,selected,disabled)]}
         self._textarea = None    # {name, disabled, text:[]}
         self._option = None      # [value_or_None, selected, disabled, text:[]]
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v or "") for k, v in attrs}
+        self.inline_handlers.extend(v for k, v in a.items() if k.startswith("on") and v)
         if "onload" in a:
             self.onload_handlers += 1
         if "onsubmit" in a:
@@ -220,6 +223,43 @@ _JS_PATTERNS = [
 ]
 
 
+
+def javascript_diagnostic(sniffer):
+    """Static hints only; never execute or fetch scripts, never expose source or values."""
+    code = "\n".join(sniffer.scripts + sniffer.inline_handlers)
+    patterns = {
+        "submit": r"\.submit\s*\(|\.requestSubmit\s*\(",
+        "open": r"\b(?:window\s*\.\s*)?open\s*\(",
+        "value_write": r"(?:\.value|\[\s*['\"]value['\"]\s*\])\s*=(?!=)",
+        "jquery_val": r"\.val\s*\(\s*[^)\s]",
+        "ready": r"DOMContentLoaded|\.ready\s*\(|\b(?:window|document)\s*\.\s*onload\s*=",
+        "activex": r"\bActiveXObject\b",
+        "xhr_fetch": r"\bXMLHttpRequest\b|\bfetch\s*\(|\.ajax\s*\(",
+        "timer": r"\b(?:setTimeout|setInterval)\s*\(",
+        "close": r"\b(?:window\s*\.\s*)?close\s*\(",
+    }
+    vals = {key: len(re.findall(pat, code, re.I)) for key, pat in patterns.items()}
+    vals["handlers"] = len(sniffer.inline_handlers)
+    vals["external_uninspected"] = sniffer.external_scripts
+    return "JS_DIAG " + " ".join("%s=%d" % (k, v) for k,v in vals.items())
+
+
+def form_reference_diagnostic(form, sniffer):
+    """Count named text controls literally referenced by inline JS; not proof of assignment."""
+    code = "\n".join(sniffer.scripts + sniffer.inline_handlers)
+    total = empty = nonempty = refs = empty_refs = 0
+    for name, typ, value, *flags in form["inputs"]:
+        if not name or typ != "text" or (len(flags) > 1 and flags[1]):
+            continue
+        total += 1
+        empty += not bool(value)
+        nonempty += bool(value)
+        # Avoid false matches within longer identifiers.
+        found = bool(re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", code))
+        refs += found
+        empty_refs += found and not bool(value)
+    return "TEXT_DIAG total=%d empty=%d nonempty=%d inline_ref=%d empty_inline_ref=%d" % (total, empty, nonempty, refs, empty_refs)
+
 def sniff_html(body, content_type, base_url, hosts):
     """本文を保存・表示せず、遷移候補の構造だけ返す。"""
     charset = "utf-8"
@@ -236,6 +276,7 @@ def sniff_html(body, content_type, base_url, hosts):
     except Exception:
         pass
     lines = ["HTML_DIAG forms=%d scripts=%d external_scripts=%d onload=%d onsubmit=%d buttons=%d" % (len(s.forms), s.script_tags, s.external_scripts, s.onload_handlers, s.event_submit_handlers, s.buttons)]
+    lines.append(javascript_diagnostic(s))
     candidates = []  # (kind, absolute_url, form_or_None, describe)
     for delay, url in s.meta_refresh:
         if url:
@@ -254,6 +295,7 @@ def sniff_html(body, content_type, base_url, hosts):
         lines.append("form[%d] method=%s target=%s action=%s fields=[%s]"
                      % (i, f["method"] if f["method"] in ("get", "post") else "other", f["target"] if f["target"] in ("_blank", "_self", "_parent", "_top") else ("named" if f["target"] else "-"), redact_url(absu, hosts), fields))
         lines.append("  FORM_DIAG[%d] %s" % (i, form_diagnostic(f)))
+        lines.append("  " + form_reference_diagnostic(f, s))
         candidates.append(("form", absu, f))
     for tag, src, typ, classid in s.embeds:
         absu = urllib.parse.urljoin(base_url, src) if src else ""
@@ -271,7 +313,7 @@ def sniff_html(body, content_type, base_url, hosts):
                 candidates.append(("script:" + label, absu, None))
             else:
                 lines.append("script %s (present)" % label)
-    if len(lines) == 1:
+    if len(lines) == 2:
         lines.append("(no form/meta/embed/script-redirect structure found; "
                      "title=%s, bytes=%d)" % ("yes" if s.title_present else "no", len(body)))
     return lines, candidates
@@ -704,7 +746,7 @@ def main(argv=None):
         if not url:
             log("STOP: URLが空です。")
             return 4
-        log("PdfDirectProbe v0.4 ua=%s save=%s" % (args.ua, bool(args.save)))
+        log("PdfDirectProbe v0.5 ua=%s save=%s" % (args.ua, bool(args.save)))
         return run(url, args.save, log, HostMapper(False),
                    UA_IE11 if args.ua == "ie11" else UA_PROBE)
     except Exception as e:  # URLや本文を含む例外文は出さない
@@ -715,7 +757,7 @@ def main(argv=None):
 
 
 
-# ---------------------------------------------------------------- GUI v0.4
+# ---------------------------------------------------------------- GUI v0.5
 # All widget access is on the Tk main thread. WinINet runs on a worker.
 def gui():
     import tkinter as tk
@@ -724,7 +766,7 @@ def gui():
     from pathlib import Path
 
     root = tk.Tk()
-    root.title("PDF Direct Probe v0.4 — 直接取得研究")
+    root.title("PDF Direct Probe v0.5 — 直接取得研究")
     root.geometry("800x620")
     root.minsize(660, 480)
     q = queue.Queue()
@@ -782,7 +824,7 @@ def gui():
             return False if kind=="confirm" else ""
         code=4
         try:
-            log("PdfDirectProbe GUI v0.4 ua=%s save=%s"%(agent,bool(target)))
+            log("PdfDirectProbe GUI v0.5 ua=%s save=%s"%(agent,bool(target)))
             code=run(url,target,log,HostMapper(False),UA_IE11 if agent=="ie11" else UA_PROBE,
                      confirm=lambda prompt:ask("confirm",prompt),choose=lambda prompt,opts:ask("choose",prompt,opts),cancelled=stop.is_set)
         except WinINetError as exc: log("ERROR: %s WinINet error=%d"%(exc.what,exc.code))
