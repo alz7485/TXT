@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-社内図面PDF 直接取得プローブ GUI v0.3 (研究用・ExLauncherとは別系統)
+社内図面PDF 直接取得プローブ GUI v0.4 (研究用・ExLauncherとは別系統)
 
 目的:
   元の図面URLから、Edge/IEモードと同じ WinINet スタックで
@@ -21,8 +21,8 @@
     WinINetの通常の統合認証・Cookie処理に任せる。
 
 使い方(Windows / Edgeと同じCitrixセッション):
-  GUI: python PdfDirectProbe_GUI_v0.3.py
-  CLI: python PdfDirectProbe_GUI_v0.3.py --save probe1.pdf --log probe1.log
+  GUI: python PdfDirectProbe_GUI_v0.4.py
+  CLI: python PdfDirectProbe_GUI_v0.4.py --save probe1.pdf --log probe1.log
   -> URL貼り付けを求められる(画面には表示されない)
 
 終了コード: 0=PDF保存成功 / 2=PDF検出だが未保存 / 3=途中で停止 / 4=エラー
@@ -43,7 +43,7 @@ MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_PDF_BYTES = 200 * 1024 * 1024
 
 UA_IE11 = ("Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko")
-UA_PROBE = "ExLauncher-PDF-Probe/0.3"
+UA_PROBE = "ExLauncher-PDF-Probe/0.4"
 
 
 # ---------------------------------------------------------------- redaction
@@ -135,12 +135,23 @@ class _Sniffer(html.parser.HTMLParser):
         self.scripts = []
         self._in_script = False
         self.title_present = False
+        self.script_tags = 0
+        self.external_scripts = 0
+        self.onload_handlers = 0
+        self.event_submit_handlers = 0
+        self.buttons = 0
         self._select = None      # {name, multiple, disabled, options:[(value,selected,disabled)]}
         self._textarea = None    # {name, disabled, text:[]}
         self._option = None      # [value_or_None, selected, disabled, text:[]]
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v or "") for k, v in attrs}
+        if "onload" in a:
+            self.onload_handlers += 1
+        if "onsubmit" in a:
+            self.event_submit_handlers += 1
+        if tag == "button":
+            self.buttons += 1
         if tag == "form":
             self._form = {"method": (a.get("method") or "get").lower(),
                           "action": a.get("action", ""),
@@ -173,6 +184,8 @@ class _Sniffer(html.parser.HTMLParser):
             src = a.get("src") or a.get("data") or ""
             self.embeds.append((tag, src, a.get("type", ""), bool(a.get("classid"))))
         elif tag == "script":
+            self.script_tags += 1
+            self.external_scripts += int(bool(a.get("src")))
             self._in_script = True
         elif tag == "title":
             self.title_present = True
@@ -222,7 +235,7 @@ def sniff_html(body, content_type, base_url, hosts):
         s.feed(text)
     except Exception:
         pass
-    lines = []
+    lines = ["HTML_DIAG forms=%d scripts=%d external_scripts=%d onload=%d onsubmit=%d buttons=%d" % (len(s.forms), s.script_tags, s.external_scripts, s.onload_handlers, s.event_submit_handlers, s.buttons)]
     candidates = []  # (kind, absolute_url, form_or_None, describe)
     for delay, url in s.meta_refresh:
         if url:
@@ -240,6 +253,7 @@ def sniff_html(body, content_type, base_url, hosts):
             fields = ",".join(([fields] if fields else []) + extra)
         lines.append("form[%d] method=%s target=%s action=%s fields=[%s]"
                      % (i, f["method"] if f["method"] in ("get", "post") else "other", f["target"] if f["target"] in ("_blank", "_self", "_parent", "_top") else ("named" if f["target"] else "-"), redact_url(absu, hosts), fields))
+        lines.append("  FORM_DIAG[%d] %s" % (i, form_diagnostic(f)))
         candidates.append(("form", absu, f))
     for tag, src, typ, classid in s.embeds:
         absu = urllib.parse.urljoin(base_url, src) if src else ""
@@ -257,10 +271,49 @@ def sniff_html(body, content_type, base_url, hosts):
                 candidates.append(("script:" + label, absu, None))
             else:
                 lines.append("script %s (present)" % label)
-    if not lines:
+    if len(lines) == 1:
         lines.append("(no form/meta/embed/script-redirect structure found; "
                      "title=%s, bytes=%d)" % ("yes" if s.title_present else "no", len(body)))
     return lines, candidates
+
+
+def form_diagnostic(form):
+    """Only allowlisted type labels and counts. Never reveal field names/values."""
+    from collections import Counter
+    counts = Counter()
+    blockers = Counter()
+    if form["method"] not in ("get", "post"):
+        blockers["unsupported_method"] += 1
+    known = {"hidden", "text", "submit", "password", "file", "button", "checkbox",
+             "radio", "image", "reset", "email", "number", "search", "tel", "url", "date"}
+    for item in form["inputs"]:
+        name, typ, value = item[:3]
+        checked = item[3] if len(item) > 3 else False
+        disabled = item[4] if len(item) > 4 else False
+        kind = typ if typ in known else "other"
+        if typ in ("password", "file"):
+            blockers[kind] += 1
+        if disabled or not name:
+            counts["inactive"] += 1
+            continue
+        if typ in ("submit", "button", "image", "reset"):
+            counts[kind] += 1
+            continue
+        if typ in ("checkbox", "radio") and not checked:
+            counts[kind + "_unchecked"] += 1
+            continue
+        counts[kind] += 1
+        if typ not in ("hidden", "password", "file"):
+            blockers[kind] += 1
+            counts[kind + ("_nonempty" if value else "_empty")] += 1
+    for key, kind in (("selects", "select"), ("textareas", "textarea")):
+        n = sum(bool(x["name"]) and not x["disabled"] for x in form.get(key, []))
+        if n:
+            counts[kind] += n
+            blockers[kind] += n
+    def fmt(c):
+        return ",".join("%s:%d" % (k, v) for k, v in sorted(c.items())) or "none"
+    return "fields=" + fmt(counts) + " blockers=" + fmt(blockers)
 
 
 def form_submission(form, action_url):
@@ -612,12 +665,13 @@ def run(url, save_dest, log, hosts, user_agent, confirm=None, choose=None, cance
                 kind, absu, form = chosen
                 referer = url
                 if form is not None:
-                    if not confirm("フォーム送信を実行しますか？ 正規の図面取得処理と確認できる場合のみ続けてください。\n" + redact_url(absu, hosts)):
-                        log("STOP: フォーム送信を中止しました。")
-                        return 3
                     sub = form_submission(form, absu)
                     if sub is None:
+                        log("BLOCKED_FORM " + form_diagnostic(form))
                         log("STOP: 有効なhidden以外の入力を含むフォーム、または未対応方式は送信しません。")
+                        return 3
+                    if not confirm("フォーム送信を実行しますか？ 正規の図面取得処理と確認できる場合のみ続けてください。\n" + redact_url(absu, hosts)):
+                        log("STOP: フォーム送信を中止しました。")
                         return 3
                     method, url, body, ctype = sub
                 else:
@@ -650,7 +704,7 @@ def main(argv=None):
         if not url:
             log("STOP: URLが空です。")
             return 4
-        log("PdfDirectProbe v0.3 ua=%s save=%s" % (args.ua, bool(args.save)))
+        log("PdfDirectProbe v0.4 ua=%s save=%s" % (args.ua, bool(args.save)))
         return run(url, args.save, log, HostMapper(False),
                    UA_IE11 if args.ua == "ie11" else UA_PROBE)
     except Exception as e:  # URLや本文を含む例外文は出さない
@@ -661,7 +715,7 @@ def main(argv=None):
 
 
 
-# ---------------------------------------------------------------- GUI v0.3
+# ---------------------------------------------------------------- GUI v0.4
 # All widget access is on the Tk main thread. WinINet runs on a worker.
 def gui():
     import tkinter as tk
@@ -670,7 +724,7 @@ def gui():
     from pathlib import Path
 
     root = tk.Tk()
-    root.title("PDF Direct Probe v0.3 — 直接取得研究")
+    root.title("PDF Direct Probe v0.4 — 直接取得研究")
     root.geometry("800x620")
     root.minsize(660, 480)
     q = queue.Queue()
@@ -728,7 +782,7 @@ def gui():
             return False if kind=="confirm" else ""
         code=4
         try:
-            log("PdfDirectProbe GUI v0.3 ua=%s save=%s"%(agent,bool(target)))
+            log("PdfDirectProbe GUI v0.4 ua=%s save=%s"%(agent,bool(target)))
             code=run(url,target,log,HostMapper(False),UA_IE11 if agent=="ie11" else UA_PROBE,
                      confirm=lambda prompt:ask("confirm",prompt),choose=lambda prompt,opts:ask("choose",prompt,opts),cancelled=stop.is_set)
         except WinINetError as exc: log("ERROR: %s WinINet error=%d"%(exc.what,exc.code))
