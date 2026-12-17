@@ -8,7 +8,7 @@ from ctypes import wintypes as w
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.13'
+VERSION = '0.14'
 ALLOWED = {'msedge.exe','iexplore.exe','acrord32.exe','acrobat.exe'}
 KEYS = [(0x11,False),(0x10,False),(0x53,False),(0x53,True),(0x10,True),(0x11,True)]
 
@@ -427,8 +427,8 @@ class App:
         self.target=None; self.observed={}; self.logs=[]; self.t0=time.monotonic()
         self.probe=None; self.conn=None; self.pending=None; self.probe_key=secrets.token_bytes(32); self.ref=None; self.tab_baseline=None; self.tab_previous=None; self.tab_stable=0; self.reported=False; self.last_probe=0; self.ref_due=None
         self.auto=False;self.auto_deadline=0;self.auto_key=None;self.auto_since=0;self.auto_count=0;self.scan_context=None;self.send_context=None
-        self.batch=None;self.batch_phase=None;self.batch_prev=None;self.batch_tab=None;self.batch_token=None;self.batch_existing=set()
-        root.title('Drawing UI Inspector v0.13');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
+        self.batch=None;self.batch_phase=None;self.batch_prev=None;self.batch_tab=None;self.batch_token=None;self.batch_existing=set();self.batch_saved=None;self.batch_anchor=None;self.batch_return_deadline=0
+        root.title('Drawing UI Inspector v0.14');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
         f=ttk.Frame(root,padding=12);f.pack(fill='both',expand=True)
         ttk.Label(f,text='図面連続保存試験（最大5件）',font=('',16,'bold')).pack(anchor='w')
         ttk.Label(f,text='許可されたPDFのみ。専用Edgeウィンドウで前面維持。従来の1件試験も利用可能。',wraplength=750).pack(anchor='w',pady=5)
@@ -450,7 +450,7 @@ class App:
         ttk.Button(row,text='ログTXT保存',command=self.save_log).pack(side='left')
         self.status=tk.StringVar(value='試験保存先を選択してください');ttk.Label(f,textvariable=self.status,wraplength=750).pack(anchor='w',pady=5)
         self.box=tk.Text(f,state='disabled',wrap='word');self.box.pack(fill='both',expand=True)
-        self.log('START v0.13');self.root.after(150,self.probe_tick)
+        self.log('START v0.14');self.root.after(150,self.probe_tick)
     def close(self):
         self.watch=False;self.stop_probe();self.root.destroy()
     def stop_probe(self):
@@ -474,7 +474,7 @@ class App:
                 except Exception:parent.close();child.close();raise
                 child.close();self.conn=parent;self.probe=proc
             self.scan_context=self.context(h) if self.auto and kind=='watch' else None
-            self.conn.send((int(h),bool(self.batch is not None and self.batch_phase in ('address','typed'))));self.pending=(kind,time.monotonic(),self.a.ident(h))
+            self.conn.send((int(h),bool(self.batch is not None and self.batch_phase in ('address','typed','cleanup_address'))));self.pending=(kind,time.monotonic(),self.a.ident(h))
         except Exception as e:
             self.log('PROBE_ERROR '+type(e).__name__);self.stop_probe();self.reset_auto_stability()
             if kind=='ref':self.finish('PDF_LEARN_FAILED')
@@ -515,7 +515,7 @@ class App:
                     if kind=='ref':self.finish('PDF_LEARN_FAILED')
                     return
                 if self.auto and kind=='watch' and self.context(ident[0])!=self.scan_context:
-                    self.reset_auto_stability();self.log('AUTO_SCAN_DISCARDED CONTEXT_CHANGED');return
+                    self.reset_auto_stability();self.log('AUTO_SCAN_DISCARDED CONTEXT_CHANGED'+(' phase='+str(self.batch_phase) if self.batch is not None else ''));return
                 self.accept_scan(kind,data);return
             if now-started>6:
                 self.log('PROBE_TIMEOUT restart_on_next_scan');self.stop_probe();self.tab_stable=0;self.reset_auto_stability();self.last_probe=now
@@ -537,7 +537,7 @@ class App:
                 self.finish('PDF_LEARN_FAILED INCOMPLETE_OR_NOT_STABLE');return
             self.ref=fingerprint(snap);self.pdf_label.set('PDF特徴：学習済み（起動中のみ）');self.finish('PDF_REFERENCE_OK');return
         if not snap['complete']:
-            self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.log('TAB_SCAN_INCOMPLETE');return
+            self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.log('TAB_SCAN_INCOMPLETE'+(' phase='+str(self.batch_phase) if self.batch is not None else ''));return
         if self.tab_baseline is None:
             if len(selected)!=1:
                 self.log('BASELINE_WAIT selected='+str(len(selected)));return
@@ -574,17 +574,17 @@ class App:
         f=ttk.Frame(win,padding=12);f.pack(fill='both',expand=True)
         ttk.Label(f,text='元の図面リンクを1行ずつ（1～5件）。図面の一括保存が許可されていることを確認してください。',wraplength=630).pack(anchor='w')
         box=tk.Text(f,height=7,wrap='none');box.pack(fill='both',expand=True,pady=8)
-        ttk.Label(f,text='専用Edgeウィンドウを用意し、5秒以内に前面にしてください。新規タブを使用し、終了時も閉じません。処理中は操作しないでください。',wraplength=630).pack(anchor='w')
+        ttk.Label(f,text='専用Edgeウィンドウを用意し、5秒以内に前面にしてください。保存確認済みの専用タブだけを閉じて次に進みます（最後の図面は残します）。処理中は操作しないでください。',wraplength=630).pack(anchor='w')
         def start():
             try:urls=parse_links(box.get('1.0','end'))
             except ValueError as e:messagebox.showerror('URL',str(e),parent=win);return
             if not messagebox.askokcancel('連続保存試験','登録した順番で正規の閲覧・スタンプ処理を通し保存します。\n図面の一致・全ページの読み込みは保証されません。保存結果は手動で確認してください。\n失敗時は停止します。実行しますか？',parent=win):return
-            win.destroy();self.batch={'urls':urls,'index':0,'run':uuid.uuid4().hex[:12]};self.batch_phase='baseline';self.begin_watch(True)
+            win.destroy();self.batch={'urls':urls,'index':0,'run':uuid.uuid4().hex[:12]};self.batch_phase='baseline';self.batch_saved=None;self.batch_anchor=None;self.begin_watch(True)
         ttk.Button(f,text='開始（5秒後に専用Edgeを登録）',command=start).pack(anchor='e',pady=8)
     def batch_keys(self,keys):
         a=self.a;h=self.target[0]
         if a.ident(h)!=self.target or a.state(h)!='FRONT' or not a.focused(h) or a.held() or any(a.known_dialog(k) for k in a.windows()):
-            self.abort_auto('BATCH_PRE_KEY_CHECK');return False
+            self.abort_auto('BATCH_PRE_KEY_CHECK phase='+str(self.batch_phase));return False
         n,err=a.inject(keys)
         if n!=len(keys):
             releases=pressed_after(keys,n)
@@ -594,17 +594,23 @@ class App:
     def batch_scan(self,snap,selected):
         if not self.batch or len(selected)!=1:return
         a=self.a;h=self.target[0];phase=self.batch_phase
+        if phase in ('cleanup','cleanup_address','cleanup_closed'):
+            self.batch_cleanup_scan(snap,selected);return
         if phase=='baseline':
-            # First run must start with only one non-PDF tab; later iterations retain saved tabs.
-            if self.batch['index']==0 and (len(snap['tabs'])!=1 or fingerprint(snap)==self.ref):
+            # Every item starts from the one dedicated anchor tab.
+            if len(snap['tabs'])!=1 or fingerprint(snap)==self.ref:
                 self.abort_auto('BATCH_NEED_ONE_NON_PDF_TAB');return
+            if self.batch['index']>0 and selected[0][0]!=self.batch_anchor:
+                self.abort_auto('BATCH_ANCHOR_CHANGED_BEFORE_NEXT');return
             self.batch_prev=selected;self.batch_existing={r[0] for r in snap['tabs'] if r[0]}
             if not selected[0][0] or any(not r[0] for r in snap['tabs']):self.abort_auto('BATCH_TAB_ID_MISSING');return
+            if self.batch['index']==0:self.batch_anchor=selected[0][0]
             self.batch_phase='newtab';self.log(f"BATCH_ITEM {self.batch['index']+1}/{len(self.batch['urls'])} OPEN_TAB")
-            self.batch_keys([(0x11,False),(0x54,False),(0x54,True),(0x11,True)]);return
+            if self.batch_keys([(0x11,False),(0x54,False),(0x54,True),(0x11,True)]):self.log('BATCH_NEW_TAB_KEY_SENT')
+            return
         if phase=='newtab':
             if not selected[0][0] or selected[0][0] in self.batch_existing or fingerprint(snap)==self.ref or snap['progress']:return
-            self.batch_tab=selected;self.batch_phase='address';self.status.set('アドレスバーの認識を待機中')
+            self.batch_tab=selected;self.batch_phase='address';self.log('BATCH_NEW_TAB_CONFIRMED');self.status.set('アドレスバーの認識を待機中')
             self.batch_keys([(0x11,False),(0x4c,False),(0x4c,True),(0x11,True)]);return
         if phase in ('address','typed'):
             if selected!=self.batch_tab:self.abort_auto('BATCH_TAB_CHANGED_BEFORE_NAV');return
@@ -624,10 +630,42 @@ class App:
     def next_batch(self):
         if not self.batch:return
         a=self.a;h=self.target[0]
-        if a.ident(h)!=self.target or a.state(h)!='FRONT':self.finish('BATCH_ABORT FOREGROUND_OR_ROOT_CHANGED');return
-        self.batch_phase='baseline';self.batch_prev=None;self.batch_tab=None;self.batch_token=None
-        self.auto=True;self.watch=True;self.busy=False;self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.auto_deadline=time.monotonic()+120;self.last_probe=0
+        if a.ident(h)!=self.target:self.finish('BATCH_ABORT ROOT_CHANGED_AFTER_SAVE');return
+        if not self.batch_return_deadline:
+            self.batch_return_deadline=time.monotonic()+15
+            self.log('BATCH_WAIT_EDGE_RETURN')
+        if a.state(h)!='FRONT' or not a.focused(h) or a.held() or any(a.known_dialog(k) for k in a.windows()):
+            if time.monotonic()>=self.batch_return_deadline:
+                self.finish('BATCH_ABORT EDGE_RETURN_TIMEOUT');return
+            self.later(300,self.next_batch);return
+        self.log('BATCH_EDGE_RETURNED')
+        self.batch_phase='cleanup';self.batch_prev=None;self.batch_tab=None;self.batch_token=None
+        self.auto=True;self.watch=True;self.busy=False;self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.auto_deadline=time.monotonic()+30;self.last_probe=0
         self.monitor()
+    def batch_cleanup_scan(self,snap,selected):
+        # Close only the selected tab identified immediately before the successful save.
+        # Never close the anchor or another tab, and never close the last tab.
+        phase=self.batch_phase
+        ids=[r[0] for r in snap['tabs']]
+        saved=self.batch_saved
+        anchor=self.batch_anchor
+        if not saved or not anchor or saved[0][0]==anchor or any(not i for i in ids) or len(set(ids))!=len(ids):
+            self.abort_auto('BATCH_CLEANUP_ID_UNVERIFIED');return
+        if phase=='cleanup_closed':
+            if ids==[anchor] and selected[0][0]==anchor:
+                self.log('BATCH_SAVED_TAB_CLOSED ANCHOR_CONFIRMED')
+                self.batch_phase='baseline';self.tab_baseline=None;self.batch_saved=None;self.auto_deadline=time.monotonic()+120;self.reset_auto_stability()
+            elif saved[0][0] not in ids and (anchor not in ids or any(i!=anchor for i in ids)):
+                self.abort_auto('BATCH_CLEANUP_UNEXPECTED_TABS')
+            return
+        if len(ids)!=2 or set(ids)!={anchor,saved[0][0]} or selected!=saved:
+            self.abort_auto('BATCH_CLEANUP_SELECTED_OR_ANCHOR_CHANGED');return
+        if phase=='cleanup':
+            self.batch_phase='cleanup_address';self.log('BATCH_CLEANUP_FOCUS_ADDRESS')
+            self.batch_keys([(0x11,False),(0x4c,False),(0x4c,True),(0x11,True)]);return
+        if not snap.get('address_focus'):return
+        self.batch_phase='cleanup_closed';self.log('BATCH_CLOSE_SAVED_TAB')
+        self.batch_keys([(0x11,False),(0x57,False),(0x57,True),(0x11,True)])
     def context(self,h):
         a=self.a;focus=a.focused(h)
         return (a.title(h),a.ident(focus),a.state(h))
@@ -657,6 +695,7 @@ class App:
         if a.held() or any(a.known_dialog(k) for k in a.windows()):
             self.abort_auto('KEY_HELD_OR_DIALOG');return
         self.log(f'AUTO_READY stable={self.auto_count} seconds={now-self.auto_since:.1f}')
+        if self.batch is not None:self.batch_saved=selected
         self.send_context=ctx;self.auto=False;self.watch=False;self.serial+=1;self.stop_probe();self.busy=True
         self.send()
     def log(self,s):
@@ -671,16 +710,16 @@ class App:
             self.batch['index']+=1;done=self.batch['index'];total=len(self.batch['urls'])
             self.log(f'BATCH_PROGRESS {done}/{total}')
             if done<total:
-                self.busy=True;self.status.set(f'{done}/{total} 件保存。次の図面へ。Edgeは前面のままにしてください。');self.later(1500,self.next_batch);return
+                self.busy=True;self.batch_return_deadline=0;self.status.set(f'{done}/{total} 件保存。Edge復帰を待機中。操作しないでください。');self.later(300,self.next_batch);return
             self.log(f'BATCH_COMPLETE {done}/{total}');self.status.set(f'連続保存完了 {done}/{total} 件。図面とスタンプを確認してください。')
         else:
             self.log(f"BATCH_STOP saved={self.batch['index']}/{len(self.batch['urls'])}")
-        self.batch=None;self.batch_phase=None;self.batch_token=None;self.auto=False;self.watch=False;self.stop_probe()
+        self.batch=None;self.batch_phase=None;self.batch_token=None;self.batch_saved=None;self.batch_anchor=None;self.batch_return_deadline=0;self.auto=False;self.watch=False;self.stop_probe()
     def cancel(self):
         self.serial+=1;self.watch=False;self.auto=False;self.send_context=None;self.target=None;self.ref_due=None;self.stop_probe();self.finish('CANCEL (送信済み操作は取り消しません)')
     def copy(self):self.root.clipboard_clear();self.root.clipboard_append(''.join(self.logs))
     def save_log(self):
-        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v013_log.txt',filetypes=[('Text','*.txt')]);
+        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v014_log.txt',filetypes=[('Text','*.txt')]);
         if p:
             try:Path(p).write_text(''.join(self.logs),encoding='utf-8-sig')
             except OSError:messagebox.showerror('ログ','保存できませんでした')
@@ -793,7 +832,7 @@ class App:
             state=pdf_state(path);stable=stable+1 if state and state==prev else 0;prev=state
             if state and state[1] and state[2] and stable>=2 and not (a.u.IsWindow(h) and a.u.IsWindowVisible(h)):
                 self.log(f'FILE bytes={state[0]} header=1 eof=1 stable=1');self.finish('RESULT PDF_SAVED');return
-            if time.monotonic()>=deadline:self.finish('RESULT SAVE_NOT_CONFIRMED');return
+            if time.monotonic()>=deadline:self.log(f'SAVE_VERIFY_TIMEOUT exists={int(bool(state))} header={int(bool(state and state[1]))} eof={int(bool(state and state[2]))} stable={stable} dialog_visible={int(bool(a.u.IsWindow(h) and a.u.IsWindowVisible(h)))}');self.finish('RESULT SAVE_NOT_CONFIRMED');return
             self.later(500,poll)
         poll()
 
@@ -852,7 +891,26 @@ def self_test():
     app.batch_scan({**other,'address_focus':True},selected_tabs(other));assert app.batch_phase=='typed' and app.a.text=='http://intranet/a'
     app.batch_scan({**other,'address_focus':True,'address_value':'wrong'},selected_tabs(other));assert app.batch_phase=='typed'
     app.batch_scan({**other,'address_focus':True,'address_value':app.batch_token},selected_tabs(other));assert app.batch_phase=='loading' and app.tab_baseline==selected_tabs(other)
-    print('42 basic and simulated checks passed')
+    # Two-item transition: the first saved tab is closed only after exact identity and address focus checks.
+    anchor={**base,'tabs':[('a','x',0,0),('b','y',1,0)]}
+    app.batch['index']=1;app.batch['urls'].append('http://intranet/b');app.batch_saved=(('b','y'),);app.batch_anchor='a';app.batch_phase='cleanup';app.tab_baseline=None
+    sent=[];app.batch_keys=lambda keys:sent.append(keys) or True
+    app.batch_cleanup_scan(anchor,selected_tabs(anchor));assert app.batch_phase=='cleanup_address' and sent[-1][1]==(0x4c,False)
+    app.batch_cleanup_scan(anchor,selected_tabs(anchor));assert len(sent)==1
+    app.batch_cleanup_scan({**anchor,'address_focus':True},selected_tabs(anchor));assert app.batch_phase=='cleanup_closed' and sent[-1][1]==(0x57,False)
+    app.batch_cleanup_scan(anchor,selected_tabs(anchor));assert app.batch_phase=='cleanup_closed'
+    app.batch_cleanup_scan(base,selected_tabs(base));assert app.batch_phase=='baseline' and app.batch_saved is None
+    app.batch_scan(base,selected_tabs(base));assert app.batch_phase=='newtab'
+    app.batch_scan(other,selected_tabs(other));assert app.batch_phase=='address'
+    app.batch_scan({**other,'address_focus':True},selected_tabs(other));assert app.a.text=='http://intranet/b'
+    app.batch_scan({**other,'address_focus':True,'address_value':app.batch_token},selected_tabs(other));assert app.batch_phase=='loading'
+    # Refuse to close if the saved tab or anchor cannot be verified.
+    app.batch_phase='cleanup';app.batch_saved=(('b','y'),);app.batch_anchor='a';sent.clear()
+    try:app.batch_cleanup_scan(base,selected_tabs(base))
+    except AssertionError as e:assert 'CHANGED' in str(e)
+    else:raise AssertionError('unsafe close accepted')
+    assert not sent
+    print('Basic and two-item simulated transition checks passed')
 
 if __name__=='__main__':
     mp.freeze_support()
