@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-社内図面PDF 直接取得プローブ GUI v0.5 (研究用・ExLauncherとは別系統)
+社内図面PDF 直接取得プローブ GUI v0.6 (研究用・ExLauncherとは別系統)
 
 目的:
   元の図面URLから、Edge/IEモードと同じ WinINet スタックで
@@ -13,6 +13,7 @@
   - ログにはURLの値・クエリ名/値・Cookie名/値・hidden値・本文を出さない。
     ホストは host1/host2... に置換し、パスは段数と拡張子だけ残す。
   - HTMLフォーム送信は hidden のみ対応（有効な非hidden入力は停止）。
+  - オプションのローカル確認画面にページタイトルと送信ボタン表示値を表示する。ログには出力しない。
   - JS_DIAG/TEXT_DIAG はインラインコードの静的な件数のみ。外部JSの取得・実行はしない。
   - HTMLフォーム送信・JS遷移先への移動は、内容を伏せた表示で
     ユーザーが y と答えた場合だけ行う。password/file入力があれば停止。
@@ -22,8 +23,8 @@
     WinINetの通常の統合認証・Cookie処理に任せる。
 
 使い方(Windows / Edgeと同じCitrixセッション):
-  GUI: python PdfDirectProbe_GUI_v0.5.py
-  CLI: python PdfDirectProbe_GUI_v0.5.py --save probe1.pdf --log probe1.log
+  GUI: python PdfDirectProbe_GUI_v0.6.py
+  CLI: python PdfDirectProbe_GUI_v0.6.py --save probe1.pdf --log probe1.log
   -> URL貼り付けを求められる(画面には表示されない)
 
 終了コード: 0=PDF保存成功 / 2=PDF検出だが未保存 / 3=途中で停止 / 4=エラー
@@ -44,7 +45,7 @@ MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_PDF_BYTES = 200 * 1024 * 1024
 
 UA_IE11 = ("Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko")
-UA_PROBE = "ExLauncher-PDF-Probe/0.5"
+UA_PROBE = "ExLauncher-PDF-Probe/0.6"
 
 
 # ---------------------------------------------------------------- redaction
@@ -136,6 +137,8 @@ class _Sniffer(html.parser.HTMLParser):
         self.scripts = []
         self._in_script = False
         self.title_present = False
+        self._in_title = False
+        self.title_text = []
         self.script_tags = 0
         self.external_scripts = 0
         self.onload_handlers = 0
@@ -192,8 +195,11 @@ class _Sniffer(html.parser.HTMLParser):
             self._in_script = True
         elif tag == "title":
             self.title_present = True
+            self._in_title = True
 
     def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
         if tag == "form":
             self._form = None
             self._select = self._textarea = self._option = None
@@ -207,6 +213,8 @@ class _Sniffer(html.parser.HTMLParser):
             self._in_script = False
 
     def handle_data(self, data):
+        if self._in_title:
+            self.title_text.append(data)
         if self._in_script:
             self.scripts.append(data)
         if self._option is not None:
@@ -260,7 +268,7 @@ def form_reference_diagnostic(form, sniffer):
         empty_refs += found and not bool(value)
     return "TEXT_DIAG total=%d empty=%d nonempty=%d inline_ref=%d empty_inline_ref=%d" % (total, empty, nonempty, refs, empty_refs)
 
-def sniff_html(body, content_type, base_url, hosts):
+def sniff_html(body, content_type, base_url, hosts, local_preview=None):
     """本文を保存・表示せず、遷移候補の構造だけ返す。"""
     charset = "utf-8"
     m = re.search(r"charset=([\w-]+)", content_type or "", re.I)
@@ -316,7 +324,25 @@ def sniff_html(body, content_type, base_url, hosts):
     if len(lines) == 2:
         lines.append("(no form/meta/embed/script-redirect structure found; "
                      "title=%s, bytes=%d)" % ("yes" if s.title_present else "no", len(body)))
+    if local_preview is not None:
+        local_preview(local_page_summary(s, candidates))
     return lines, candidates
+
+
+def local_page_summary(sniffer, candidates):
+    # Local display only. Never pass this string to logs, disk, or clipboard.
+    def short(value):
+        return " ".join(value.split())[:100] or "（空欄）"
+    out = ["社内画面のみ・ログには含みません。", "ページタイトル: " + short("".join(sniffer.title_text))]
+    for i, f in enumerate(sniffer.forms):
+        out.append("フォーム %d: 送信ボタンの表示値" % i)
+        for j, item in enumerate(f["inputs"]):
+            if item[1] in ("submit", "button", "reset"):
+                out.append("  %d: %s (%s)" % (j+1, short(item[2]), item[1]))
+    out.append("遷移候補（番号はこのページ内だけで有効）")
+    for i, (kind, url, form) in enumerate(candidates):
+        out.append("  %d: %s%s" % (i, kind, " [送信制限あり]" if form is not None and form_submission(form, url) is None else ""))
+    return "\n".join(out)
 
 
 def form_diagnostic(form):
@@ -598,7 +624,7 @@ def ask_yes(prompt):
         return False
 
 
-def run(url, save_dest, log, hosts, user_agent, confirm=None, choose=None, cancelled=None):
+def run(url, save_dest, log, hosts, user_agent, confirm=None, choose=None, cancelled=None, local_preview=None):
     confirm = confirm or ask_yes
     choose = choose or (lambda prompt, options: input(prompt).strip())
     cancelled = cancelled or (lambda: False)
@@ -677,12 +703,14 @@ def run(url, save_dest, log, hosts, user_agent, confirm=None, choose=None, cance
                 if not looks_html:
                     log("STOP: HTMLでもPDFでもない応答です。本文は出力しません。")
                     return 3
-                lines, candidates = sniff_html(body_bytes, ctype_h, url, hosts)
+                lines, candidates = sniff_html(body_bytes, ctype_h, url, hosts, local_preview)
                 for line in lines:
                     log("  " + line)
                 if not candidates:
                     log("STOP: 追える遷移候補がありません。JS実行が必須の可能性。")
                     return 3
+                for i, (kind, absu, form) in enumerate(candidates):
+                    log("  CANDIDATE step=%d index=%d kind=%s form_blocked=%d" % (step, i, kind, form is not None and form_submission(form, absu) is None))
                 # 候補選択: 1件なら確認、複数なら番号選択
                 chosen = None
                 if len(candidates) == 1:
@@ -705,6 +733,7 @@ def run(url, save_dest, log, hosts, user_agent, confirm=None, choose=None, cance
                     log("STOP: ユーザー判断で停止しました。")
                     return 3
                 kind, absu, form = chosen
+                log("  SELECTED step=%d index=%d kind=%s" % (step, next(i for i,c in enumerate(candidates) if c is chosen), kind))
                 referer = url
                 if form is not None:
                     sub = form_submission(form, absu)
@@ -746,7 +775,7 @@ def main(argv=None):
         if not url:
             log("STOP: URLが空です。")
             return 4
-        log("PdfDirectProbe v0.5 ua=%s save=%s" % (args.ua, bool(args.save)))
+        log("PdfDirectProbe v0.6 ua=%s save=%s" % (args.ua, bool(args.save)))
         return run(url, args.save, log, HostMapper(False),
                    UA_IE11 if args.ua == "ie11" else UA_PROBE)
     except Exception as e:  # URLや本文を含む例外文は出さない
@@ -757,7 +786,7 @@ def main(argv=None):
 
 
 
-# ---------------------------------------------------------------- GUI v0.5
+# ---------------------------------------------------------------- GUI v0.6
 # All widget access is on the Tk main thread. WinINet runs on a worker.
 def gui():
     import tkinter as tk
@@ -766,7 +795,7 @@ def gui():
     from pathlib import Path
 
     root = tk.Tk()
-    root.title("PDF Direct Probe v0.5 — 直接取得研究")
+    root.title("PDF Direct Probe v0.6 — 直接取得研究")
     root.geometry("800x620")
     root.minsize(660, 480)
     q = queue.Queue()
@@ -778,6 +807,7 @@ def gui():
     save_var = tk.BooleanVar(value=True)
     dest = tk.StringVar(value=str(Path.home() / "probe1.pdf"))
     ua = tk.StringVar(value="ie11")
+    preview_var = tk.BooleanVar(value=True)
     status = tk.StringVar(value="待機中 — 許可された図面1件のみ")
     outer = ttk.Frame(root, padding=12)
     outer.pack(fill="both", expand=True)
@@ -801,6 +831,7 @@ def gui():
     ttk.Label(fields,text="User-Agent").grid(row=2,column=0,sticky="w")
     ua_box=ttk.Combobox(fields,textvariable=ua,values=("ie11","probe"),state="readonly",width=12)
     ua_box.grid(row=2,column=1,sticky="w")
+    ttk.Checkbutton(outer,text="ページタイトル・送信ボタン名を社内画面だけで確認（ログ非出力）",variable=preview_var).pack(anchor="w",pady=(6,0))
     ttk.Label(outer,text="認証・スタンプを維持し、HTML遷移は確認してから実行。既存PDFは上書きしません。",wraplength=720).pack(anchor="w",pady=8)
     bar=ttk.Frame(outer);bar.pack(fill="x",pady=(0,6))
     def append(line):
@@ -812,7 +843,7 @@ def gui():
         for w in (entry,dest_entry,browse_btn,start_btn): w.configure(state="disabled" if busy else "normal")
         ua_box.configure(state="disabled" if busy else "readonly")
         cancel_btn.configure(state="normal" if busy else "disabled")
-    def worker(url,target,agent):
+    def worker(url,target,agent,preview):
         def log(line=""): q.put(("log",line))
         def ask(kind,prompt,opts=None):
             if stop.is_set(): return False if kind=="confirm" else ""
@@ -824,9 +855,10 @@ def gui():
             return False if kind=="confirm" else ""
         code=4
         try:
-            log("PdfDirectProbe GUI v0.5 ua=%s save=%s"%(agent,bool(target)))
+            log("PdfDirectProbe GUI v0.6 ua=%s save=%s"%(agent,bool(target)))
             code=run(url,target,log,HostMapper(False),UA_IE11 if agent=="ie11" else UA_PROBE,
-                     confirm=lambda prompt:ask("confirm",prompt),choose=lambda prompt,opts:ask("choose",prompt,opts),cancelled=stop.is_set)
+                     confirm=lambda prompt:ask("confirm",prompt),choose=lambda prompt,opts:ask("choose",prompt,opts),cancelled=stop.is_set,
+                     local_preview=(lambda summary:ask("preview",summary)) if preview else None)
         except WinINetError as exc: log("ERROR: %s WinINet error=%d"%(exc.what,exc.code))
         except InterruptedError: log("STOP: 中止しました。")
         except Exception as exc: log("ERROR: "+type(exc).__name__)
@@ -853,7 +885,7 @@ def gui():
         if not messagebox.askyesno("試験開始","社内規則で許可された図面1件を、元URLから正規の認証経路で取得する試験を開始しますか？",parent=root):return
         lines.clear();output.configure(state="normal");output.delete("1.0","end");output.configure(state="disabled")
         stop.clear();set_busy(True);status.set("通信中…")
-        threading.Thread(target=worker,args=(url,target,ua.get()),daemon=True).start()
+        threading.Thread(target=worker,args=(url,target,ua.get(),preview_var.get()),daemon=True).start()
     def cancel():
         stop.set();status.set("中止要求済み — 現在の通信の終了を待っています")
     def export():
@@ -886,6 +918,7 @@ def gui():
                     result=False if kind=="confirm" else ""
                     if not stop.is_set():
                         if kind=="confirm":result=messagebox.askyesno("遷移の確認",prompt,parent=root)
+                        elif kind=="preview":messagebox.showinfo("社内確認のみ（ログ非出力）",prompt,parent=root)
                         else:
                             opts_text="\n".join("%d: %s"%(i,x) for i,x in enumerate(opts))
                             result=simpledialog.askstring("遷移候補",prompt+"\n\n"+opts_text,parent=root) or ""
