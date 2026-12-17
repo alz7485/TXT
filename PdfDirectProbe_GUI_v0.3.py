@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-社内図面PDF 直接取得プローブ GUI v0.2 (研究用・ExLauncherとは別系統)
+社内図面PDF 直接取得プローブ GUI v0.3 (研究用・ExLauncherとは別系統)
 
 目的:
   元の図面URLから、Edge/IEモードと同じ WinINet スタックで
@@ -12,6 +12,7 @@
   - URLは引数に書かず、対話入力(非表示)または --url-file で読む。
   - ログにはURLの値・クエリ名/値・Cookie名/値・hidden値・本文を出さない。
     ホストは host1/host2... に置換し、パスは段数と拡張子だけ残す。
+  - HTMLフォーム送信は hidden のみ対応（有効な非hidden入力は停止）。
   - HTMLフォーム送信・JS遷移先への移動は、内容を伏せた表示で
     ユーザーが y と答えた場合だけ行う。password/file入力があれば停止。
   - PDFは --save 指定時だけ全量読み取り保存する(上書き禁止)。
@@ -20,8 +21,8 @@
     WinINetの通常の統合認証・Cookie処理に任せる。
 
 使い方(Windows / Edgeと同じCitrixセッション):
-  GUI: python PdfDirectProbe_GUI_v0.2.py
-  CLI: python PdfDirectProbe_GUI_v0.2.py --save probe1.pdf --log probe1.log
+  GUI: python PdfDirectProbe_GUI_v0.3.py
+  CLI: python PdfDirectProbe_GUI_v0.3.py --save probe1.pdf --log probe1.log
   -> URL貼り付けを求められる(画面には表示されない)
 
 終了コード: 0=PDF保存成功 / 2=PDF検出だが未保存 / 3=途中で停止 / 4=エラー
@@ -42,7 +43,7 @@ MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_PDF_BYTES = 200 * 1024 * 1024
 
 UA_IE11 = ("Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko")
-UA_PROBE = "ExLauncher-PDF-Probe/0.1"
+UA_PROBE = "ExLauncher-PDF-Probe/0.3"
 
 
 # ---------------------------------------------------------------- redaction
@@ -134,6 +135,9 @@ class _Sniffer(html.parser.HTMLParser):
         self.scripts = []
         self._in_script = False
         self.title_present = False
+        self._select = None      # {name, multiple, disabled, options:[(value,selected,disabled)]}
+        self._textarea = None    # {name, disabled, text:[]}
+        self._option = None      # [value_or_None, selected, disabled, text:[]]
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v or "") for k, v in attrs}
@@ -145,7 +149,21 @@ class _Sniffer(html.parser.HTMLParser):
             self.forms.append(self._form)
         elif tag == "input" and self._form is not None:
             self._form["inputs"].append(
-                (a.get("name", ""), (a.get("type") or "text").lower(), a.get("value", "")))
+                (a.get("name", ""), (a.get("type") or "text").lower(),
+                 a.get("value", "on" if (a.get("type") or "").lower()
+                       in ("checkbox", "radio") else ""),
+                 "checked" in a, "disabled" in a))
+        elif tag == "select" and self._form is not None:
+            self._select = {"name": a.get("name", ""), "multiple": "multiple" in a,
+                            "disabled": "disabled" in a, "options": []}
+            self._form.setdefault("selects", []).append(self._select)
+        elif tag == "option" and self._select is not None:
+            self._option = [a.get("value"), "selected" in a, "disabled" in a, []]
+            self._select["options"].append(self._option)
+        elif tag == "textarea" and self._form is not None:
+            self._textarea = {"name": a.get("name", ""), "disabled": "disabled" in a,
+                              "text": []}
+            self._form.setdefault("textareas", []).append(self._textarea)
         elif tag == "meta" and a.get("http-equiv", "").lower() == "refresh":
             m = re.match(r"\s*([\d.]+)\s*(?:;\s*url\s*=\s*(.+))?$", a.get("content", ""), re.I)
             if m:
@@ -162,12 +180,23 @@ class _Sniffer(html.parser.HTMLParser):
     def handle_endtag(self, tag):
         if tag == "form":
             self._form = None
+            self._select = self._textarea = self._option = None
+        elif tag == "select":
+            self._select = self._option = None
+        elif tag == "option":
+            self._option = None
+        elif tag == "textarea":
+            self._textarea = None
         elif tag == "script":
             self._in_script = False
 
     def handle_data(self, data):
         if self._in_script:
             self.scripts.append(data)
+        if self._option is not None:
+            self._option[3].append(data)
+        if self._textarea is not None:
+            self._textarea["text"].append(data)
 
 
 _JS_PATTERNS = [
@@ -204,7 +233,11 @@ def sniff_html(body, content_type, base_url, hosts):
             lines.append("meta-refresh delay=%s (self)" % delay)
     for i, f in enumerate(s.forms):
         absu = urllib.parse.urljoin(base_url, f["action"] or base_url)
-        fields = ",".join("field%d:%s" % (j+1, t if t in ("hidden", "text", "submit", "password", "file", "button", "checkbox", "radio", "image", "reset") else "other") for j, (n, t, _) in enumerate(f["inputs"]))
+        fields = ",".join("field%d:%s" % (j+1, t if t in ("hidden", "text", "submit", "password", "file", "button", "checkbox", "radio", "image", "reset") else "other") for j, (n, t, *_) in enumerate(f["inputs"]))
+        extra = ["select%d" % (j+1) for j, _ in enumerate(f.get("selects", []))]
+        extra += ["textarea%d" % (j+1) for j, _ in enumerate(f.get("textareas", []))]
+        if extra:
+            fields = ",".join(([fields] if fields else []) + extra)
         lines.append("form[%d] method=%s target=%s action=%s fields=[%s]"
                      % (i, f["method"] if f["method"] in ("get", "post") else "other", f["target"] if f["target"] in ("_blank", "_self", "_parent", "_top") else ("named" if f["target"] else "-"), redact_url(absu, hosts), fields))
         candidates.append(("form", absu, f))
@@ -235,16 +268,23 @@ def form_submission(form, action_url):
     if form["method"] not in ("get", "post"):
         return None
     pairs = []
-    for name, typ, value in form["inputs"]:
+    for item in form["inputs"]:
+        name, typ, value = item[:3]
+        checked = item[3] if len(item) > 3 else False
+        disabled = item[4] if len(item) > 4 else False
         if typ in ("password", "file"):
             return None
         if typ in ("submit", "button", "image", "reset"):
             continue
-        if not name:
+        if not name or disabled:
+            continue
+        if typ in ("checkbox", "radio") and not checked:
             continue
         if typ != "hidden":
             return None
         pairs.append((name, value))
+    if any(x["name"] and not x["disabled"] for x in form.get("selects", []) + form.get("textareas", [])):
+        return None
     encoded = urllib.parse.urlencode(pairs)
     if form["method"] == "post":
         return "POST", action_url, encoded.encode("utf-8"), \
@@ -484,7 +524,7 @@ def run(url, save_dest, log, hosts, user_agent, confirm=None, choose=None, cance
             if p.scheme.lower() not in ("http", "https") or not p.hostname or p.username or p.password:
                 log("STOP: 安全なHTTP(S) URLではありません。")
                 return 3
-            key = hashlib.sha256((method + " " + url).encode()).hexdigest()
+            key = hashlib.sha256((method + " " + url).encode() + b"\0" + (body or b"")).hexdigest()
             if key in visited:
                 log("STOP: 同じ遷移の繰り返しを検出しました。")
                 return 3
@@ -577,7 +617,7 @@ def run(url, save_dest, log, hosts, user_agent, confirm=None, choose=None, cance
                         return 3
                     sub = form_submission(form, absu)
                     if sub is None:
-                        log("STOP: hidden以外の入力を含むフォーム、または未対応方式は送信しません。")
+                        log("STOP: 有効なhidden以外の入力を含むフォーム、または未対応方式は送信しません。")
                         return 3
                     method, url, body, ctype = sub
                 else:
@@ -610,7 +650,7 @@ def main(argv=None):
         if not url:
             log("STOP: URLが空です。")
             return 4
-        log("PdfDirectProbe v0.2 ua=%s save=%s" % (args.ua, bool(args.save)))
+        log("PdfDirectProbe v0.3 ua=%s save=%s" % (args.ua, bool(args.save)))
         return run(url, args.save, log, HostMapper(False),
                    UA_IE11 if args.ua == "ie11" else UA_PROBE)
     except Exception as e:  # URLや本文を含む例外文は出さない
@@ -621,7 +661,7 @@ def main(argv=None):
 
 
 
-# ---------------------------------------------------------------- GUI v0.2
+# ---------------------------------------------------------------- GUI v0.3
 # All widget access is on the Tk main thread. WinINet runs on a worker.
 def gui():
     import tkinter as tk
@@ -630,7 +670,7 @@ def gui():
     from pathlib import Path
 
     root = tk.Tk()
-    root.title("PDF Direct Probe v0.2 — 直接取得研究")
+    root.title("PDF Direct Probe v0.3 — 直接取得研究")
     root.geometry("800x620")
     root.minsize(660, 480)
     q = queue.Queue()
@@ -688,7 +728,7 @@ def gui():
             return False if kind=="confirm" else ""
         code=4
         try:
-            log("PdfDirectProbe GUI v0.2 ua=%s save=%s"%(agent,bool(target)))
+            log("PdfDirectProbe GUI v0.3 ua=%s save=%s"%(agent,bool(target)))
             code=run(url,target,log,HostMapper(False),UA_IE11 if agent=="ie11" else UA_PROBE,
                      confirm=lambda prompt:ask("confirm",prompt),choose=lambda prompt,opts:ask("choose",prompt,opts),cancelled=stop.is_set)
         except WinINetError as exc: log("ERROR: %s WinINet error=%d"%(exc.what,exc.code))
