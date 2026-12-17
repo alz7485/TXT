@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-社内図面PDF 直接取得プローブ GUI v0.6 (研究用・ExLauncherとは別系統)
+社内図面PDF 直接取得プローブ GUI v0.7 (研究用・ExLauncherとは別系統)
 
 目的:
   元の図面URLから、Edge/IEモードと同じ WinINet スタックで
@@ -23,8 +23,8 @@
     WinINetの通常の統合認証・Cookie処理に任せる。
 
 使い方(Windows / Edgeと同じCitrixセッション):
-  GUI: python PdfDirectProbe_GUI_v0.6.py
-  CLI: python PdfDirectProbe_GUI_v0.6.py --save probe1.pdf --log probe1.log
+  GUI: python PdfDirectProbe_GUI_v0.7.py
+  CLI: python PdfDirectProbe_GUI_v0.7.py --save probe1.pdf --log probe1.log
   -> URL貼り付けを求められる(画面には表示されない)
 
 終了コード: 0=PDF保存成功 / 2=PDF検出だが未保存 / 3=途中で停止 / 4=エラー
@@ -45,7 +45,7 @@ MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_PDF_BYTES = 200 * 1024 * 1024
 
 UA_IE11 = ("Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko")
-UA_PROBE = "ExLauncher-PDF-Probe/0.6"
+UA_PROBE = "ExLauncher-PDF-Probe/0.7"
 
 
 # ---------------------------------------------------------------- redaction
@@ -232,6 +232,39 @@ _JS_PATTERNS = [
 
 
 
+# Static diagnostic only. No script evaluation; names and values never leave memory.
+_OPEN_CALL = re.compile(r"\bwindow\s*\.\s*open\s*\(", re.I)
+_LITERAL_ARG = re.compile(r"\s*(?P<q>['\"])(?P<value>[^'\"\\\r\n]*)(?P=q)\s*(?P<end>[,)])")
+
+def popup_diagnostic(sniffer):
+    code = "\n".join(sniffer.scripts + sniffer.inline_handlers)
+    counts = dict(open=0, literal=0, expression_or_unknown=0, blank=0,
+                  named_target=0, form_target_match=0, submit=0, target_write=0,
+                  action_write=0, close=0)
+    targets = {f["target"] for f in sniffer.forms if f["target"]}
+    for m in _OPEN_CALL.finditer(code):
+        counts["open"] += 1
+        a = _LITERAL_ARG.match(code, m.end())
+        if not a:
+            counts["expression_or_unknown"] += 1
+            continue
+        counts["literal"] += 1
+        if not a["value"] or a["value"].lower() == "about:blank":
+            counts["blank"] += 1
+        if a["end"] == ",":
+            b = _LITERAL_ARG.match(code, a.end())
+            if b and b["value"] and not b["value"].startswith("_"):
+                counts["named_target"] += 1
+                if b["value"] in targets:
+                    counts["form_target_match"] += 1
+    for key, pattern in (("submit", r"\.submit\s*\("),
+                         ("target_write", r"\.target\s*=(?!=)"),
+                         ("action_write", r"\.action\s*=(?!=)"),
+                         ("close", r"\bwindow\s*\.\s*close\s*\(")):
+        counts[key] = len(re.findall(pattern, code, re.I))
+    return "POPUP_DIAG " + " ".join(f"{k}={v}" for k,v in counts.items())
+
+
 def javascript_diagnostic(sniffer):
     """Static hints only; never execute or fetch scripts, never expose source or values."""
     code = "\n".join(sniffer.scripts + sniffer.inline_handlers)
@@ -285,6 +318,7 @@ def sniff_html(body, content_type, base_url, hosts, local_preview=None):
         pass
     lines = ["HTML_DIAG forms=%d scripts=%d external_scripts=%d onload=%d onsubmit=%d buttons=%d" % (len(s.forms), s.script_tags, s.external_scripts, s.onload_handlers, s.event_submit_handlers, s.buttons)]
     lines.append(javascript_diagnostic(s))
+    lines.append(popup_diagnostic(s))
     candidates = []  # (kind, absolute_url, form_or_None, describe)
     for delay, url in s.meta_refresh:
         if url:
@@ -316,6 +350,9 @@ def sniff_html(body, content_type, base_url, hosts, local_preview=None):
     for label, pat in _JS_PATTERNS:
         for m in pat.finditer(script_text):
             if m.groups() and m.group(1):
+                if label == "window.open" and not re.match(r"\s*[,)]", script_text[m.end():]):
+                    lines.append("script window.open (expression or unknown; not offered)")
+                    continue
                 absu = urllib.parse.urljoin(base_url, m.group(1))
                 lines.append("script %s -> %s" % (label, redact_url(absu, hosts)))
                 candidates.append(("script:" + label, absu, None))
@@ -775,7 +812,7 @@ def main(argv=None):
         if not url:
             log("STOP: URLが空です。")
             return 4
-        log("PdfDirectProbe v0.6 ua=%s save=%s" % (args.ua, bool(args.save)))
+        log("PdfDirectProbe v0.7 ua=%s save=%s" % (args.ua, bool(args.save)))
         return run(url, args.save, log, HostMapper(False),
                    UA_IE11 if args.ua == "ie11" else UA_PROBE)
     except Exception as e:  # URLや本文を含む例外文は出さない
@@ -786,7 +823,7 @@ def main(argv=None):
 
 
 
-# ---------------------------------------------------------------- GUI v0.6
+# ---------------------------------------------------------------- GUI v0.7
 # All widget access is on the Tk main thread. WinINet runs on a worker.
 def gui():
     import tkinter as tk
@@ -795,7 +832,7 @@ def gui():
     from pathlib import Path
 
     root = tk.Tk()
-    root.title("PDF Direct Probe v0.6 — 直接取得研究")
+    root.title("PDF Direct Probe v0.7 — 直接取得研究")
     root.geometry("800x620")
     root.minsize(660, 480)
     q = queue.Queue()
@@ -855,7 +892,7 @@ def gui():
             return False if kind=="confirm" else ""
         code=4
         try:
-            log("PdfDirectProbe GUI v0.6 ua=%s save=%s"%(agent,bool(target)))
+            log("PdfDirectProbe GUI v0.7 ua=%s save=%s"%(agent,bool(target)))
             code=run(url,target,log,HostMapper(False),UA_IE11 if agent=="ie11" else UA_PROBE,
                      confirm=lambda prompt:ask("confirm",prompt),choose=lambda prompt,opts:ask("choose",prompt,opts),cancelled=stop.is_set,
                      local_preview=(lambda summary:ask("preview",summary)) if preview else None)
