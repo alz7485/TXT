@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""One-shot authorized PDF Save As dialog test. Windows only. No network."""
+"""Authorized PDF Save As and sequential Edge navigation trial. Windows only. No direct HTTP client."""
 import os, sys, time, ctypes as c
 import multiprocessing as mp
 import hashlib, secrets
@@ -8,7 +8,7 @@ from ctypes import wintypes as w
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.12'
+VERSION = '0.13'
 ALLOWED = {'msedge.exe','iexplore.exe','acrord32.exe','acrobat.exe'}
 KEYS = [(0x11,False),(0x10,False),(0x53,False),(0x53,True),(0x10,True),(0x11,True)]
 
@@ -121,6 +121,14 @@ class API:
         c.set_last_error(0)
         n=int(self.u.SendInput(len(keys),array,c.sizeof(self.Input)))
         return n,c.get_last_error() if n!=len(keys) else 0
+    def inject_text(self,text):
+        # UTF-16 keyboard packets; no clipboard access or network requests.
+        raw=text.encode('utf-16-le'); units=[int.from_bytes(raw[i:i+2],'little') for i in range(0,len(raw),2)]
+        arr=(self.Input*(2*len(units)))()
+        for i,u in enumerate(units):
+            for j in (0,1):
+                arr[2*i+j].type=1;arr[2*i+j].data.ki=self.Keyboard(0,u,4|(2 if j else 0),0,0)
+        return int(self.u.SendInput(len(arr),arr,c.sizeof(self.Input)))==len(arr)
     def held(self):
         return any(self.u.GetAsyncKeyState(k)&0x8000 for k in (0x10,0x11,0x12,0x5b,0x5c,0x53))
     def snapshot(self,root):
@@ -135,6 +143,7 @@ class API:
 
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # dlg IDs from dlgs.h: edt1=0x480, cmb13=0x47c; IDOK=1.
 FILE_IDS={0x480,0x47c}
@@ -303,7 +312,7 @@ class TabProbe:
         try: return bool(p)
         finally: self.release(p)
 
-    def scan(self,h,key):
+    def scan(self,h,key,address=False):
         root=self.out(self.auto,6,(self.w.HWND,),(h,))
         if not root: raise RuntimeError('NO_ROOT')
         def token(obj):
@@ -349,7 +358,22 @@ class TabProbe:
             return True
         self.u.EnumChildWindows(h,visit,0)
         result['shape']=tuple(sorted(classes.items()));result['pdf_class']=pdf
+        result['address_focus']=False;result['address_value']=None
+        e=self.out(self.auto,8) if address else None
+        if e:
+            try:
+                aid=self.string(e,29).casefold();name=self.string(e,23).casefold()
+                # Strict allowlist for a focused browser address bar, not a web form.
+                if self.number(e,21)==50004 and self.number(e,26)==1 and self.number(e,20)==self.window_pid(h) and (aid=='addresseditbox' or name in ('address and search bar','アドレスと検索バー','アドレス バー','アドレスバー')):
+                    v=self.out(e,16,(self.i,),(10002,))
+                    try:
+                        if v and self.number(v,5)==0:
+                            result['address_focus']=True;result['address_value']=token(self.string(v,4))
+                    finally:self.release(v)
+            finally:self.release(e)
         return result
+    def window_pid(self,h):
+        p=self.w.DWORD();self.u.GetWindowThreadProcessId(h,self.c.byref(p));return p.value
 
 def probe_worker(conn,key):
     try:
@@ -357,7 +381,9 @@ def probe_worker(conn,key):
         while True:
             h=conn.recv()
             if h is None:break
-            try:conn.send(('ok',probe.scan(h,key)))
+            try:
+                handle,address=h if isinstance(h,tuple) else (h,False)
+                conn.send(('ok',probe.scan(handle,key,address)))
             except Exception as e:conn.send(('error',type(e).__name__))
     except (EOFError,OSError):pass
     except Exception as e:
@@ -381,6 +407,19 @@ def auto_gate(snap, reference, baseline, stable_count, stable_seconds, focus_ok,
     return bool(eligible(snap, reference, baseline) and stable_count >= 4
                 and stable_seconds >= 3.0 and focus_ok and front)
 
+def parse_links(text):
+    lines=[x.strip() for x in text.splitlines() if x.strip()]
+    if not 1<=len(lines)<=5:raise ValueError('1～5件のURLを1行ずつ指定してください。')
+    for line in lines:
+        if len(line)>2048 or any(ch.isspace() or ord(ch)<32 or ord(ch)==127 for ch in line):raise ValueError('URLに空白・制御文字があるか、長すぎます。')
+        try:
+            u=urlsplit(line)
+            if u.scheme.lower() not in ('http','https') or not u.hostname or u.username is not None or u.password is not None or '\\' in line:raise ValueError
+            _=u.port
+        except ValueError:raise ValueError('HTTP(S)の通常の図面URLのみ指定できます。') from None
+    if len(set(lines))!=len(lines):raise ValueError('重複したURLがあります。')
+    return lines
+
 class App:
     def __init__(self,root,a):
         self.root=root; self.a=a; a.init_input(); self.folder=None; self.sig=None
@@ -388,10 +427,11 @@ class App:
         self.target=None; self.observed={}; self.logs=[]; self.t0=time.monotonic()
         self.probe=None; self.conn=None; self.pending=None; self.probe_key=secrets.token_bytes(32); self.ref=None; self.tab_baseline=None; self.tab_previous=None; self.tab_stable=0; self.reported=False; self.last_probe=0; self.ref_due=None
         self.auto=False;self.auto_deadline=0;self.auto_key=None;self.auto_since=0;self.auto_count=0;self.scan_context=None;self.send_context=None
-        root.title('Drawing UI Inspector v0.12');root.geometry('850x790');root.protocol('WM_DELETE_WINDOW',self.close)
+        self.batch=None;self.batch_phase=None;self.batch_prev=None;self.batch_tab=None;self.batch_token=None;self.batch_existing=set()
+        root.title('Drawing UI Inspector v0.13');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
         f=ttk.Frame(root,padding=12);f.pack(fill='both',expand=True)
-        ttk.Label(f,text='図面1件の統合保存試験',font=('',16,'bold')).pack(anchor='w')
-        ttk.Label(f,text='社内規則で認められたPDFのみ。1件だけの自動保存試験を追加。リンクは手動で開く。Edgeの前面維持が必要です。',wraplength=750).pack(anchor='w',pady=5)
+        ttk.Label(f,text='図面連続保存試験（最大5件）',font=('',16,'bold')).pack(anchor='w')
+        ttk.Label(f,text='許可されたPDFのみ。専用Edgeウィンドウで前面維持。従来の1件試験も利用可能。',wraplength=750).pack(anchor='w',pady=5)
         ttk.Button(f,text='① 試験保存先フォルダ',command=self.choose).pack(anchor='w')
         self.folder_label=tk.StringVar(value='未選択');ttk.Label(f,textvariable=self.folder_label,wraplength=750).pack(anchor='w')
         ttk.Button(f,text='② 8秒後にファイル名欄を学習',command=self.learn).pack(anchor='w',pady=5)
@@ -405,11 +445,12 @@ class App:
         ttk.Label(f,text='PDFが正しいことを確認して押し、5秒以内にPDFを前面に戻して中央をクリック。',wraplength=750).pack(anchor='w')
         ttk.Button(f,text='⑤ 1件自動保存を開始（5秒後に元ページ登録）',command=self.arm_auto).pack(anchor='w',pady=5)
         ttk.Label(f,text='BASELINE_READY 後、目的のリンクを1回だけ開く。保存終了まで他のタブ・アプリを操作しない。',wraplength=750).pack(anchor='w')
+        ttk.Button(f,text='⑥ URLから連続保存試験（1～5件）',command=self.batch_setup).pack(anchor='w',pady=5)
         row=ttk.Frame(f);row.pack(fill='x');ttk.Button(row,text='中止・監視停止',command=self.cancel).pack(side='left');ttk.Button(row,text='ログコピー',command=self.copy).pack(side='left',padx=6)
         ttk.Button(row,text='ログTXT保存',command=self.save_log).pack(side='left')
         self.status=tk.StringVar(value='試験保存先を選択してください');ttk.Label(f,textvariable=self.status,wraplength=750).pack(anchor='w',pady=5)
         self.box=tk.Text(f,state='disabled',wrap='word');self.box.pack(fill='both',expand=True)
-        self.log('START v0.12');self.root.after(150,self.probe_tick)
+        self.log('START v0.13');self.root.after(150,self.probe_tick)
     def close(self):
         self.watch=False;self.stop_probe();self.root.destroy()
     def stop_probe(self):
@@ -433,7 +474,7 @@ class App:
                 except Exception:parent.close();child.close();raise
                 child.close();self.conn=parent;self.probe=proc
             self.scan_context=self.context(h) if self.auto and kind=='watch' else None
-            self.conn.send(int(h));self.pending=(kind,time.monotonic(),self.a.ident(h))
+            self.conn.send((int(h),bool(self.batch is not None and self.batch_phase in ('address','typed'))));self.pending=(kind,time.monotonic(),self.a.ident(h))
         except Exception as e:
             self.log('PROBE_ERROR '+type(e).__name__);self.stop_probe();self.reset_auto_stability()
             if kind=='ref':self.finish('PDF_LEARN_FAILED')
@@ -460,7 +501,7 @@ class App:
             if self.a.state(self.target[0])!='FRONT':
                 self.abort_auto('FOREGROUND_LOST');return
             if now>=self.auto_deadline:
-                self.abort_auto('TIMEOUT');return
+                self.abort_auto('TIMEOUT'+(' phase='+str(self.batch_phase) if self.batch is not None else ''));return
         if self.pending:
             kind,started,ident=self.pending
             if self.conn.poll():
@@ -501,7 +542,7 @@ class App:
             if len(selected)!=1:
                 self.log('BASELINE_WAIT selected='+str(len(selected)));return
             self.tab_baseline=selected;self.log('BASELINE_READY')
-            if self.auto:
+            if self.auto and self.batch is None:
                 self.status.set('BASELINE_READY：目的の図面リンクを1回だけ開いてください。')
                 try:
                     import winsound
@@ -517,12 +558,76 @@ class App:
             # Do not log raw names, paths, or IDs (including runtime IDs).
             self.log(f"TAB_SCAN tabs={len(current)} selected={len(selected)} changed_add={len(added)} changed_remove={len(removed)} docs={snap['docs']} visible_docs={snap['visible_docs']} progress={snap['progress']} adobe_class={snap['pdf_class']} match={int(match)}")
             self.tab_stable=0;self.reported=False;self.tab_previous=state
+        if self.batch is not None and self.batch_phase!='loading':
+            self.batch_scan(snap,selected);return
         if eligible(snap,self.ref,self.tab_baseline):
             self.tab_stable+=1
             if self.tab_stable>=3 and not self.reported:
                 self.reported=True;self.log('PDF_CANDIDATE stable=3 (読込完了の保証なし)');self.status.set('PDF候補を検出。安定待ち中。' if self.auto else 'PDF候補を検出。目的の図面・表示完了を確認して④を実行してください。')
         else:self.tab_stable=0;self.reported=False
         if self.auto:self.auto_scan(snap,selected,state)
+    def batch_setup(self):
+        if self.busy or self.auto or self.batch is not None:return
+        if not self.folder or not self.sig or not self.ref:
+            self.finish('ABORT NEED_FOLDER_FIELD_PDF_REFERENCE');return
+        win=tk.Toplevel(self.root);win.title('連続保存試験');win.geometry('680x320');win.transient(self.root);win.grab_set()
+        f=ttk.Frame(win,padding=12);f.pack(fill='both',expand=True)
+        ttk.Label(f,text='元の図面リンクを1行ずつ（1～5件）。図面の一括保存が許可されていることを確認してください。',wraplength=630).pack(anchor='w')
+        box=tk.Text(f,height=7,wrap='none');box.pack(fill='both',expand=True,pady=8)
+        ttk.Label(f,text='専用Edgeウィンドウを用意し、5秒以内に前面にしてください。新規タブを使用し、終了時も閉じません。処理中は操作しないでください。',wraplength=630).pack(anchor='w')
+        def start():
+            try:urls=parse_links(box.get('1.0','end'))
+            except ValueError as e:messagebox.showerror('URL',str(e),parent=win);return
+            if not messagebox.askokcancel('連続保存試験','登録した順番で正規の閲覧・スタンプ処理を通し保存します。\n図面の一致・全ページの読み込みは保証されません。保存結果は手動で確認してください。\n失敗時は停止します。実行しますか？',parent=win):return
+            win.destroy();self.batch={'urls':urls,'index':0,'run':uuid.uuid4().hex[:12]};self.batch_phase='baseline';self.begin_watch(True)
+        ttk.Button(f,text='開始（5秒後に専用Edgeを登録）',command=start).pack(anchor='e',pady=8)
+    def batch_keys(self,keys):
+        a=self.a;h=self.target[0]
+        if a.ident(h)!=self.target or a.state(h)!='FRONT' or not a.focused(h) or a.held() or any(a.known_dialog(k) for k in a.windows()):
+            self.abort_auto('BATCH_PRE_KEY_CHECK');return False
+        n,err=a.inject(keys)
+        if n!=len(keys):
+            releases=pressed_after(keys,n)
+            if releases:a.inject(releases)
+            self.abort_auto('BATCH_KEY_INCOMPLETE');return False
+        return True
+    def batch_scan(self,snap,selected):
+        if not self.batch or len(selected)!=1:return
+        a=self.a;h=self.target[0];phase=self.batch_phase
+        if phase=='baseline':
+            # First run must start with only one non-PDF tab; later iterations retain saved tabs.
+            if self.batch['index']==0 and (len(snap['tabs'])!=1 or fingerprint(snap)==self.ref):
+                self.abort_auto('BATCH_NEED_ONE_NON_PDF_TAB');return
+            self.batch_prev=selected;self.batch_existing={r[0] for r in snap['tabs'] if r[0]}
+            if not selected[0][0] or any(not r[0] for r in snap['tabs']):self.abort_auto('BATCH_TAB_ID_MISSING');return
+            self.batch_phase='newtab';self.log(f"BATCH_ITEM {self.batch['index']+1}/{len(self.batch['urls'])} OPEN_TAB")
+            self.batch_keys([(0x11,False),(0x54,False),(0x54,True),(0x11,True)]);return
+        if phase=='newtab':
+            if not selected[0][0] or selected[0][0] in self.batch_existing or fingerprint(snap)==self.ref or snap['progress']:return
+            self.batch_tab=selected;self.batch_phase='address';self.status.set('アドレスバーの認識を待機中')
+            self.batch_keys([(0x11,False),(0x4c,False),(0x4c,True),(0x11,True)]);return
+        if phase in ('address','typed'):
+            if selected!=self.batch_tab:self.abort_auto('BATCH_TAB_CHANGED_BEFORE_NAV');return
+            if not snap.get('address_focus'):return
+            if phase=='address':
+                if not self.batch_keys([(0x11,False),(0x41,False),(0x41,True),(0x11,True)]):return
+                url=self.batch['urls'][self.batch['index']]
+                if a.ident(h)!=self.target or a.state(h)!='FRONT' or not a.focused(h) or a.held():self.abort_auto('BATCH_TEXT_TARGET_CHANGED');return
+                if not a.inject_text(url):self.abort_auto('BATCH_TEXT_INCOMPLETE');return
+                self.batch_token=hashlib.blake2b(repr(url).encode('utf-8','replace'),key=self.probe_key,digest_size=8).hexdigest()
+                self.batch_phase='typed';self.log('BATCH_ADDRESS_TYPED');return
+            if snap.get('address_value')!=self.batch_token:return
+            self.log('BATCH_ADDRESS_VERIFIED')
+            # Baseline is the new tab before navigating, not an older PDF.
+            self.tab_baseline=selected;self.batch_phase='loading';self.auto_deadline=time.monotonic()+120;self.reset_auto_stability()
+            self.batch_keys([(0x0d,False),(0x0d,True)]);return
+    def next_batch(self):
+        if not self.batch:return
+        a=self.a;h=self.target[0]
+        if a.ident(h)!=self.target or a.state(h)!='FRONT':self.finish('BATCH_ABORT FOREGROUND_OR_ROOT_CHANGED');return
+        self.batch_phase='baseline';self.batch_prev=None;self.batch_tab=None;self.batch_token=None
+        self.auto=True;self.watch=True;self.busy=False;self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.auto_deadline=time.monotonic()+120;self.last_probe=0
+        self.monitor()
     def context(self,h):
         a=self.a;focus=a.focused(h)
         return (a.title(h),a.ident(focus),a.state(h))
@@ -539,6 +644,8 @@ class App:
         self.begin_watch(True)
     def auto_scan(self,snap,selected,state):
         h=self.target[0];a=self.a;now=time.monotonic();ctx=self.context(h)
+        if self.batch is not None and (len(selected)!=1 or not selected[0][0] or selected[0][0] in self.batch_existing):
+            self.reset_auto_stability();return
         if not eligible(snap,self.ref,self.tab_baseline) or ctx[1] is None or ctx[2]!='FRONT':
             self.reset_auto_stability();return
         key=(state,ctx)
@@ -550,7 +657,7 @@ class App:
         if a.held() or any(a.known_dialog(k) for k in a.windows()):
             self.abort_auto('KEY_HELD_OR_DIALOG');return
         self.log(f'AUTO_READY stable={self.auto_count} seconds={now-self.auto_since:.1f}')
-        self.send_context=ctx;self.auto=False;self.watch=False;self.stop_probe();self.busy=True
+        self.send_context=ctx;self.auto=False;self.watch=False;self.serial+=1;self.stop_probe();self.busy=True
         self.send()
     def log(self,s):
         line=f'[{time.monotonic()-self.t0:.1f}s] {s}\n';self.logs.append(line);self.box.config(state='normal');self.box.insert('end',line);self.box.see('end');self.box.config(state='disabled')
@@ -558,11 +665,22 @@ class App:
         token=self.serial; self.root.after(ms,lambda:fn() if token==self.serial else None)
     def finish(self,s):
         self.busy=False;self.status.set(s);self.log(s)
+        if self.batch is None:return
+        if s.startswith('REGISTER_OK'):return
+        if s=='RESULT PDF_SAVED':
+            self.batch['index']+=1;done=self.batch['index'];total=len(self.batch['urls'])
+            self.log(f'BATCH_PROGRESS {done}/{total}')
+            if done<total:
+                self.busy=True;self.status.set(f'{done}/{total} 件保存。次の図面へ。Edgeは前面のままにしてください。');self.later(1500,self.next_batch);return
+            self.log(f'BATCH_COMPLETE {done}/{total}');self.status.set(f'連続保存完了 {done}/{total} 件。図面とスタンプを確認してください。')
+        else:
+            self.log(f"BATCH_STOP saved={self.batch['index']}/{len(self.batch['urls'])}")
+        self.batch=None;self.batch_phase=None;self.batch_token=None;self.auto=False;self.watch=False;self.stop_probe()
     def cancel(self):
         self.serial+=1;self.watch=False;self.auto=False;self.send_context=None;self.target=None;self.ref_due=None;self.stop_probe();self.finish('CANCEL (送信済み操作は取り消しません)')
     def copy(self):self.root.clipboard_clear();self.root.clipboard_append(''.join(self.logs))
     def save_log(self):
-        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v012_log.txt',filetypes=[('Text','*.txt')]);
+        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v013_log.txt',filetypes=[('Text','*.txt')]);
         if p:
             try:Path(p).write_text(''.join(self.logs),encoding='utf-8-sig')
             except OSError:messagebox.showerror('ログ','保存できませんでした')
@@ -657,7 +775,7 @@ class App:
                 if time.monotonic()>=deadline:self.log(f'CONTROLS learned={len(ed)} save={len(bt)}');self.finish('ABORT CONTROLS_NOT_FOUND');return
                 self.later(300,ready);return
             self.log('CONTROLS learned=1 save=1');edit,button=ed[0],bt[0];ei,bi=a.ident(edit),a.ident(button)
-            path=self.folder/('DrawingTest_'+uuid.uuid4().hex+'.pdf')
+            path=self.folder/(f"DrawingBatch_{self.batch['run']}_{self.batch['index']+1:03d}.pdf" if self.batch else 'DrawingTest_'+uuid.uuid4().hex+'.pdf')
             if path.exists() or not self.folder.is_dir() or not valid() or not a.u.IsChild(h,edit) or not a.u.IsChild(h,button):self.finish('ABORT PRE_INPUT_CHECK');return
             ok,res,err=a.set_text(edit,str(path));self.log(f'SETTEXT accepted={int(ok)} error={err}')
             match=ok and a.read_text(edit)==str(path);self.log('READBACK match='+str(int(match)))
@@ -713,7 +831,28 @@ def self_test():
     assert not auto_gate(*args,4,3.0,False,True)
     assert not auto_gate(*args,4,3.0,True,False)
     assert not auto_gate(base,fingerprint(base),selected_tabs(base),4,3.0,True,True)
-    print('27 basic checks passed')
+    assert parse_links('http://intranet/a\nhttps://intranet/b')==['http://intranet/a','https://intranet/b']
+    for invalid in ('','file:///a','http://','http://u:p@host/a','http://host/a b','http://host/a\nhttp://host/a','\n'.join('http://host/'+str(i) for i in range(6))):
+        try:parse_links(invalid)
+        except ValueError:pass
+        else:raise AssertionError('invalid URL accepted')
+    # Simulate the batch state machine without invoking Windows APIs.
+    from types import SimpleNamespace
+    class FakeA:
+        def ident(self,h):return (h,)
+        def state(self,h):return 'FRONT'
+        def focused(self,h):return h
+        def held(self):return False
+        def inject_text(self,text):self.text=text;return True
+    app=App.__new__(App);app.a=FakeA();app.target=(1,);app.batch={'index':0,'urls':['http://intranet/a']};app.batch_phase='baseline';app.ref=('different',);app.probe_key=b'x'*32;app.status=SimpleNamespace(set=lambda x:None);app.log=lambda x:None;app.batch_keys=lambda keys:True;app.abort_auto=lambda reason:(_ for _ in ()).throw(AssertionError(reason));app.reset_auto_stability=lambda:None
+    app.batch_scan(base,selected_tabs(base));assert app.batch_phase=='newtab'
+    app.batch_scan(base,selected_tabs(base));assert app.batch_phase=='newtab'
+    app.batch_scan(other,selected_tabs(other));assert app.batch_phase=='address'
+    app.batch_scan(other,selected_tabs(other));assert app.batch_phase=='address'
+    app.batch_scan({**other,'address_focus':True},selected_tabs(other));assert app.batch_phase=='typed' and app.a.text=='http://intranet/a'
+    app.batch_scan({**other,'address_focus':True,'address_value':'wrong'},selected_tabs(other));assert app.batch_phase=='typed'
+    app.batch_scan({**other,'address_focus':True,'address_value':app.batch_token},selected_tabs(other));assert app.batch_phase=='loading' and app.tab_baseline==selected_tabs(other)
+    print('42 basic and simulated checks passed')
 
 if __name__=='__main__':
     mp.freeze_support()
