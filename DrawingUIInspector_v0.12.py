@@ -8,7 +8,7 @@ from ctypes import wintypes as w
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.11'
+VERSION = '0.12'
 ALLOWED = {'msedge.exe','iexplore.exe','acrord32.exe','acrobat.exe'}
 KEYS = [(0x11,False),(0x10,False),(0x53,False),(0x53,True),(0x10,True),(0x11,True)]
 
@@ -206,7 +206,7 @@ class SaveAPI(API):
         return False
 
 
-# One-shot integration; no automatic link navigation or readiness claim.
+# One-shot integration; automatic candidate-based save only after explicit arming.
 def signature(row):
     return row[1].casefold(), row[2], tuple(row[3])
 
@@ -376,16 +376,22 @@ def eligible(snap,reference,baseline):
                 and not snap['progress'] and len(selected_tabs(snap))==1
                 and selected_tabs(snap)!=baseline and fingerprint(snap)==reference)
 
+def auto_gate(snap, reference, baseline, stable_count, stable_seconds, focus_ok, front):
+    # Readiness heuristic, not proof of full download or drawing identity.
+    return bool(eligible(snap, reference, baseline) and stable_count >= 4
+                and stable_seconds >= 3.0 and focus_ok and front)
+
 class App:
     def __init__(self,root,a):
         self.root=root; self.a=a; a.init_input(); self.folder=None; self.sig=None
         self.dialog_sig=None; self.busy=False; self.serial=0; self.watch=False
         self.target=None; self.observed={}; self.logs=[]; self.t0=time.monotonic()
         self.probe=None; self.conn=None; self.pending=None; self.probe_key=secrets.token_bytes(32); self.ref=None; self.tab_baseline=None; self.tab_previous=None; self.tab_stable=0; self.reported=False; self.last_probe=0; self.ref_due=None
-        root.title('Drawing UI Inspector v0.11');root.geometry('850x730');root.protocol('WM_DELETE_WINDOW',self.close)
+        self.auto=False;self.auto_deadline=0;self.auto_key=None;self.auto_since=0;self.auto_count=0;self.scan_context=None;self.send_context=None
+        root.title('Drawing UI Inspector v0.12');root.geometry('850x790');root.protocol('WM_DELETE_WINDOW',self.close)
         f=ttk.Frame(root,padding=12);f.pack(fill='both',expand=True)
         ttk.Label(f,text='図面1件の統合保存試験',font=('',16,'bold')).pack(anchor='w')
-        ttk.Label(f,text='社内規則で認められたPDFのみ。リンク操作と最終確認は手動。タブ・PDF候補の監視を追加。保存処理はv0.10を維持。',wraplength=750).pack(anchor='w',pady=5)
+        ttk.Label(f,text='社内規則で認められたPDFのみ。1件だけの自動保存試験を追加。リンクは手動で開く。Edgeの前面維持が必要です。',wraplength=750).pack(anchor='w',pady=5)
         ttk.Button(f,text='① 試験保存先フォルダ',command=self.choose).pack(anchor='w')
         self.folder_label=tk.StringVar(value='未選択');ttk.Label(f,textvariable=self.folder_label,wraplength=750).pack(anchor='w')
         ttk.Button(f,text='② 8秒後にファイル名欄を学習',command=self.learn).pack(anchor='w',pady=5)
@@ -397,11 +403,13 @@ class App:
         ttk.Label(f,text='元のリンクページを前面にして登録。登録後、BASELINE_READY が出てから図面リンクをクリック。候補判定は保存許可ではありません。',wraplength=750).pack(anchor='w')
         ttk.Button(f,text='④ PDF表示確認済み → 5秒後に自動保存',command=self.arm).pack(anchor='w',pady=5)
         ttk.Label(f,text='PDFが正しいことを確認して押し、5秒以内にPDFを前面に戻して中央をクリック。',wraplength=750).pack(anchor='w')
+        ttk.Button(f,text='⑤ 1件自動保存を開始（5秒後に元ページ登録）',command=self.arm_auto).pack(anchor='w',pady=5)
+        ttk.Label(f,text='BASELINE_READY 後、目的のリンクを1回だけ開く。保存終了まで他のタブ・アプリを操作しない。',wraplength=750).pack(anchor='w')
         row=ttk.Frame(f);row.pack(fill='x');ttk.Button(row,text='中止・監視停止',command=self.cancel).pack(side='left');ttk.Button(row,text='ログコピー',command=self.copy).pack(side='left',padx=6)
         ttk.Button(row,text='ログTXT保存',command=self.save_log).pack(side='left')
         self.status=tk.StringVar(value='試験保存先を選択してください');ttk.Label(f,textvariable=self.status,wraplength=750).pack(anchor='w',pady=5)
         self.box=tk.Text(f,state='disabled',wrap='word');self.box.pack(fill='both',expand=True)
-        self.log('START v0.11');self.root.after(150,self.probe_tick)
+        self.log('START v0.12');self.root.after(150,self.probe_tick)
     def close(self):
         self.watch=False;self.stop_probe();self.root.destroy()
     def stop_probe(self):
@@ -424,12 +432,13 @@ class App:
                 try:proc.start()
                 except Exception:parent.close();child.close();raise
                 child.close();self.conn=parent;self.probe=proc
+            self.scan_context=self.context(h) if self.auto and kind=='watch' else None
             self.conn.send(int(h));self.pending=(kind,time.monotonic(),self.a.ident(h))
         except Exception as e:
-            self.log('PROBE_ERROR '+type(e).__name__);self.stop_probe()
+            self.log('PROBE_ERROR '+type(e).__name__);self.stop_probe();self.reset_auto_stability()
             if kind=='ref':self.finish('PDF_LEARN_FAILED')
     def learn_pdf(self):
-        if self.busy:return
+        if self.busy or self.auto:return
         self.watch=False;self.stop_probe();self.target=None;self.ref=None;self.pdf_label.set('PDF特徴：未学習')
         self.busy=True;self.status.set('5秒以内に表示済みPDFを前面にしてください');self.later(5000,self.capture_pdf)
     def capture_pdf(self):
@@ -440,26 +449,35 @@ class App:
         try:self.probe_step()
         except Exception as e:
             kind=self.pending[0] if self.pending else None
-            self.stop_probe();self.log('PROBE_ERROR '+type(e).__name__)
+            self.stop_probe();self.reset_auto_stability();self.log('PROBE_ERROR '+type(e).__name__)
             if kind=='ref':self.finish('PDF_LEARN_FAILED')
         finally:self.root.after(150,self.probe_tick)
     def probe_step(self):
         now=time.monotonic()
+        if self.auto and self.watch:
+            if not self.target or self.a.ident(self.target[0])!=self.target:
+                self.abort_auto('TARGET_CHANGED');return
+            if self.a.state(self.target[0])!='FRONT':
+                self.abort_auto('FOREGROUND_LOST');return
+            if now>=self.auto_deadline:
+                self.abort_auto('TIMEOUT');return
         if self.pending:
             kind,started,ident=self.pending
             if self.conn.poll():
                 typ,data=self.conn.recv();self.pending=None;self.last_probe=now
                 if self.a.ident(ident[0])!=ident or self.a.u.IsIconic(ident[0]):
-                    self.log('PROBE_DISCARDED TARGET_OR_STATE_CHANGED');self.tab_stable=0
+                    self.log('PROBE_DISCARDED TARGET_OR_STATE_CHANGED');self.tab_stable=0;self.reset_auto_stability()
                     if kind=='ref':self.finish('PDF_LEARN_FAILED TARGET_CHANGED')
                     return
                 if typ!='ok':
-                    self.log('PROBE_ERROR '+str(data));self.stop_probe();self.tab_stable=0
+                    self.log('PROBE_ERROR '+str(data));self.stop_probe();self.tab_stable=0;self.reset_auto_stability()
                     if kind=='ref':self.finish('PDF_LEARN_FAILED')
                     return
+                if self.auto and kind=='watch' and self.context(ident[0])!=self.scan_context:
+                    self.reset_auto_stability();self.log('AUTO_SCAN_DISCARDED CONTEXT_CHANGED');return
                 self.accept_scan(kind,data);return
             if now-started>6:
-                self.log('PROBE_TIMEOUT restart_on_next_scan');self.stop_probe();self.tab_stable=0;self.last_probe=now
+                self.log('PROBE_TIMEOUT restart_on_next_scan');self.stop_probe();self.tab_stable=0;self.reset_auto_stability();self.last_probe=now
                 if kind=='ref':self.finish('PDF_LEARN_FAILED TIMEOUT')
             return
         if not self.watch or self.busy or not self.target or now-self.last_probe<.5:return
@@ -478,11 +496,17 @@ class App:
                 self.finish('PDF_LEARN_FAILED INCOMPLETE_OR_NOT_STABLE');return
             self.ref=fingerprint(snap);self.pdf_label.set('PDF特徴：学習済み（起動中のみ）');self.finish('PDF_REFERENCE_OK');return
         if not snap['complete']:
-            self.tab_stable=0;self.reported=False;self.log('TAB_SCAN_INCOMPLETE');return
+            self.tab_stable=0;self.reported=False;self.reset_auto_stability();self.log('TAB_SCAN_INCOMPLETE');return
         if self.tab_baseline is None:
             if len(selected)!=1:
                 self.log('BASELINE_WAIT selected='+str(len(selected)));return
             self.tab_baseline=selected;self.log('BASELINE_READY')
+            if self.auto:
+                self.status.set('BASELINE_READY：目的の図面リンクを1回だけ開いてください。')
+                try:
+                    import winsound
+                    winsound.MessageBeep()
+                except (ImportError,RuntimeError):pass
         # UIA runtime IDs may be reused; report name changes separately.
         current=tuple(sorted((r[0] or '',r[1],str(r[2])) for r in snap['tabs']))
         match=bool(self.ref and fingerprint(snap)==self.ref)
@@ -496,8 +520,38 @@ class App:
         if eligible(snap,self.ref,self.tab_baseline):
             self.tab_stable+=1
             if self.tab_stable>=3 and not self.reported:
-                self.reported=True;self.log('PDF_CANDIDATE stable=3 (目視確認が必要)');self.status.set('PDF候補を検出。目的の図面・表示完了を確認して④を実行してください。')
+                self.reported=True;self.log('PDF_CANDIDATE stable=3 (読込完了の保証なし)');self.status.set('PDF候補を検出。安定待ち中。' if self.auto else 'PDF候補を検出。目的の図面・表示完了を確認して④を実行してください。')
         else:self.tab_stable=0;self.reported=False
+        if self.auto:self.auto_scan(snap,selected,state)
+    def context(self,h):
+        a=self.a;focus=a.focused(h)
+        return (a.title(h),a.ident(focus),a.state(h))
+    def reset_auto_stability(self):
+        self.auto_key=None;self.auto_since=0;self.auto_count=0
+    def abort_auto(self,reason):
+        self.auto=False;self.watch=False;self.serial+=1;self.stop_probe();self.reset_auto_stability();self.send_context=None
+        self.finish('AUTO_ABORT '+reason)
+    def arm_auto(self):
+        if self.busy or self.auto:return
+        if not self.folder or not self.sig or not self.ref:
+            self.finish('ABORT NEED_FOLDER_FIELD_PDF_REFERENCE');return
+        if not messagebox.askokcancel('1件の自動保存試験','元ページを登録してから、保存を許可された目的のリンクを1回だけ開きます。\nPDF候補検出後に前面のEdgeへ保存キーを1回送信します。\n図面の一致・全ページの読込は保証されません。保存後に図面とスタンプを確認してください。\n処理中は他のタブやアプリを操作しないでください。'):return
+        self.begin_watch(True)
+    def auto_scan(self,snap,selected,state):
+        h=self.target[0];a=self.a;now=time.monotonic();ctx=self.context(h)
+        if not eligible(snap,self.ref,self.tab_baseline) or ctx[1] is None or ctx[2]!='FRONT':
+            self.reset_auto_stability();return
+        key=(state,ctx)
+        if self.auto_key!=key:
+            self.auto_key=key;self.auto_since=now;self.auto_count=1
+            self.log('AUTO_STABILITY_START');return
+        self.auto_count+=1
+        if not auto_gate(snap,self.ref,self.tab_baseline,self.auto_count,now-self.auto_since,ctx[1] is not None,ctx[2]=='FRONT'):return
+        if a.held() or any(a.known_dialog(k) for k in a.windows()):
+            self.abort_auto('KEY_HELD_OR_DIALOG');return
+        self.log(f'AUTO_READY stable={self.auto_count} seconds={now-self.auto_since:.1f}')
+        self.send_context=ctx;self.auto=False;self.watch=False;self.stop_probe();self.busy=True
+        self.send()
     def log(self,s):
         line=f'[{time.monotonic()-self.t0:.1f}s] {s}\n';self.logs.append(line);self.box.config(state='normal');self.box.insert('end',line);self.box.see('end');self.box.config(state='disabled')
     def later(self,ms,fn):
@@ -505,19 +559,19 @@ class App:
     def finish(self,s):
         self.busy=False;self.status.set(s);self.log(s)
     def cancel(self):
-        self.serial+=1;self.watch=False;self.target=None;self.ref_due=None;self.stop_probe();self.finish('CANCEL (送信済み操作は取り消しません)')
+        self.serial+=1;self.watch=False;self.auto=False;self.send_context=None;self.target=None;self.ref_due=None;self.stop_probe();self.finish('CANCEL (送信済み操作は取り消しません)')
     def copy(self):self.root.clipboard_clear();self.root.clipboard_append(''.join(self.logs))
     def save_log(self):
-        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v011_log.txt',filetypes=[('Text','*.txt')]);
+        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v012_log.txt',filetypes=[('Text','*.txt')]);
         if p:
             try:Path(p).write_text(''.join(self.logs),encoding='utf-8-sig')
             except OSError:messagebox.showerror('ログ','保存できませんでした')
     def choose(self):
-        if self.busy:return
+        if self.busy or self.auto:return
         p=filedialog.askdirectory(mustexist=True)
         if p:self.folder=Path(p);self.folder_label.set(p)
     def learn(self):
-        if self.busy:return
+        if self.busy or self.auto:return
         self.sig=None;self.dialog_sig=None;self.learn_label.set('未学習');self.busy=True
         self.status.set('8秒以内に保存画面を開き、ファイル名欄をクリックしてマウスを置いてください')
         self.later(8000,self.learn_now)
@@ -534,17 +588,21 @@ class App:
         a=self.a
         return bool(h and a.u.IsWindow(h) and a.exe(h)=='msedge.exe' and a.cls(h).startswith('Chrome_WidgetWin') and not a.known_dialog(h))
     def start_watch(self):
-        if self.busy:return
+        if self.busy or self.auto:return
+        self.begin_watch(False)
+    def begin_watch(self,auto):
+        self.auto=auto;self.send_context=None;self.reset_auto_stability()
         self.watch=False;self.serial+=1;self.stop_probe();self.target=None;self.observed={};self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.busy=True
         self.status.set('5秒以内に元リンクのあるEdgeを前面にしてください');self.later(5000,self.register)
     def register(self):
         a=self.a;h=a.u.GetForegroundWindow()
-        if not self.edge(h):self.finish('REGISTER_FAILED NOT_EDGE');return
-        self.target=a.ident(h);self.observed={};self.watch=True;self.finish('REGISTER_OK BASELINE_READY まで待機してください');self.monitor()
+        if not self.edge(h):self.auto=False;self.finish('REGISTER_FAILED NOT_EDGE');return
+        self.target=a.ident(h);self.observed={};self.watch=True;self.auto_deadline=time.monotonic()+120;self.finish('REGISTER_OK BASELINE_READY まで待機してください');self.monitor()
     def monitor(self):
         if not self.watch:return
         a=self.a;h=self.target[0];alive=a.ident(h)==self.target
         if not alive:
+            if self.auto:self.abort_auto('ROOT_GONE');return
             self.watch=False;self.log('TRACK ROOT_GONE (再登録が必要)');return
         # Native title/focus changes are only hints, not tab identities or PDF readiness.
         focus=a.focused(h); title=a.title(h); state=a.state(h)
@@ -554,16 +612,19 @@ class App:
             self.log(f'TRACK title_changed={int(old is not None and title!=old[0])} focus_changed={int(old is not None and focus!=old[1])} state={state}')
         self.later(300,self.monitor)
     def arm(self):
-        if self.busy:return
+        if self.busy or self.auto:return
         if not self.folder or not self.sig or not self.target:self.finish('ABORT NEED_FOLDER_LEARN_TARGET');return
         if not messagebox.askokcancel('1件試験','表示されたPDFが目的の図面であることを確認済みですか？\n5秒以内に登録したEdgeのPDF中央をクリックしてください。\n認証・スタンプ処理後のPDFを指定フォルダに新規保存します。'):return
-        self.watch=False;self.stop_probe();self.busy=True;self.status.set('5秒以内に対象PDFを前面にしてください');self.later(5000,self.send)
+        self.send_context=None;self.watch=False;self.stop_probe();self.busy=True;self.status.set('5秒以内に対象PDFを前面にしてください');self.later(5000,self.send)
     def send(self):
         a=self.a;h=self.target[0]
         if a.ident(h)!=self.target or a.state(h)!='FRONT' or not a.focused(h) or a.held():self.finish('ABORT TARGET_OR_FOCUS_OR_KEY');return
         baseline=set(a.windows())
         if any(a.known_dialog(k) for k in baseline):self.finish('ABORT EXISTING_SAVE_DIALOG');return
         if a.ident(h)!=self.target or a.state(h)!='FRONT' or not a.focused(h) or a.held():self.finish('ABORT PRE_SEND_CHECK');return
+        if self.send_context is not None and self.context(h)!=self.send_context:
+            self.send_context=None;self.finish('AUTO_ABORT FINAL_CONTEXT_CHANGED');return
+        self.send_context=None
         n,err=a.inject(KEYS);self.log(f'SENDINPUT accepted={n}/6 error={err}')
         if n!=6:
             keys=pressed_after(KEYS,n)
@@ -645,7 +706,14 @@ def self_test():
     assert not eligible({**other,'pdf_class':0},fingerprint(base),selected_tabs(base))
     assert not eligible(other,None,selected_tabs(base))
     assert not eligible({**other,'tabs':[]},fingerprint(base),selected_tabs(base))
-    print('21 basic checks passed')
+    args=(other,fingerprint(base),selected_tabs(base))
+    assert auto_gate(*args,4,3.0,True,True)
+    assert not auto_gate(*args,3,3.0,True,True)
+    assert not auto_gate(*args,4,2.9,True,True)
+    assert not auto_gate(*args,4,3.0,False,True)
+    assert not auto_gate(*args,4,3.0,True,False)
+    assert not auto_gate(base,fingerprint(base),selected_tabs(base),4,3.0,True,True)
+    print('27 basic checks passed')
 
 if __name__=='__main__':
     mp.freeze_support()
