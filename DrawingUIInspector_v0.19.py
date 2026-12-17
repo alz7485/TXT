@@ -2,13 +2,13 @@
 """Authorized PDF Save As and sequential Edge navigation trial. Windows only. No direct HTTP client."""
 import os, sys, time, ctypes as c
 import multiprocessing as mp
-import hashlib, secrets
+import hashlib, secrets, json, argparse, re
 from collections import Counter
 from ctypes import wintypes as w
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.16'
+VERSION = '0.19'
 ALLOWED = {'msedge.exe','iexplore.exe','acrord32.exe','acrobat.exe'}
 FOREGROUND_GRACE = 15.0
 KEYS = [(0x11,False),(0x10,False),(0x53,False),(0x53,True),(0x10,True),(0x11,True)]
@@ -465,6 +465,157 @@ def parse_links(text):
     if len(set(lines))!=len(lines):raise ValueError('重複したURLがあります。')
     return lines
 
+def normalize_filename(value):
+    # Explicit basename only. Never interpret a drawing number as a path.
+    value=value.strip(' ')
+    if not value or value.endswith(('.', ' ')) or any(ch in '<>:"/\\|?*' or ord(ch)<32 or ord(ch)==127 for ch in value):
+        raise ValueError('図番・ファイル名に使用できない文字があります。')
+    name=value if value.lower().endswith('.pdf') else value+'.pdf'
+    stem=name[:-4]
+    reserved={'CON','PRN','AUX','NUL','CONIN$','CONOUT$'}|{f'{p}{n}' for p in ('COM','LPT') for n in '123456789¹²³'}
+    if not stem or stem in ('.','..') or stem.endswith(('.', ' ')) or stem.split('.')[0].rstrip(' ').upper() in reserved or len(name.encode('utf-16-le'))//2>120:
+        raise ValueError('図番・ファイル名が無効か長すぎます。')
+    return name
+
+def parse_batch_rows(text,run):
+    rows=[line for line in text.splitlines() if line.strip()]
+    if not 1<=len(rows)<=5:raise ValueError('1～5件を1行ずつ指定してください。')
+    urls=[];names=[]
+    for i,row in enumerate(rows,1):
+        fields=row.split('\t')
+        if len(fields)==1:
+            urls.append(fields[0].strip());names.append(f'DrawingBatch_{run}_{i:03d}.pdf')
+        elif len(fields)==2:
+            names.append(normalize_filename(fields[0]));urls.append(fields[1].strip())
+        else:raise ValueError(f'{i}行目：図番とURLはタブ1個で区切ってください。')
+        if not urls[-1]:raise ValueError(f'{i}行目：URLがありません。')
+    urls=parse_links('\n'.join(urls))
+    if len({n.casefold() for n in names})!=len(names):raise ValueError('保存ファイル名が重複しています。')
+    return urls,names
+
+def validate_batch_paths(folder,names):
+    if not folder.is_dir():raise ValueError('保存先フォルダが見つかりません。')
+    for i,name in enumerate(names,1):
+        path=folder/name
+        if len(str(path.absolute()).encode('utf-16-le'))//2>240:raise ValueError(f'{i}行目：保存パスが長すぎます。')
+        if path.exists() or path.is_symlink():raise ValueError(f'{i}行目：同名ファイルが存在します。上書きしません。')
+
+# Portable learning profile: only control signatures, class-count fingerprints
+# and their hash key. No window handles, URLs, credentials, titles or documents.
+PROFILE_SCHEMA = 'drawing-ui-profile/1'
+REQUEST_SCHEMA = 'drawing-save-request/1'
+
+def json_read(path, limit=128*1024):
+    with open(path,'rb') as f:
+        raw=f.read(limit+1)
+    return json_decode(raw,limit)
+
+def json_decode(raw,limit=128*1024):
+    if len(raw)>limit:raise ValueError('JSONが大きすぎます。')
+    def unique(pairs):
+        obj={}
+        for k,v in pairs:
+            if k in obj:raise ValueError('JSONキーが重複しています。')
+            obj[k]=v
+        return obj
+    return json.loads(raw.decode('utf-8-sig'),object_pairs_hook=unique)
+
+def integer(v,lo,hi):
+    return type(v) is int and lo<=v<=hi
+
+def profile_decode(obj):
+    def require(ok):
+        if not ok:raise ValueError('学習JSONの形式または内容が不正です。')
+    require(isinstance(obj,dict) and set(obj)=={'schema','key','field','dialog','pdf'} and obj['schema']==PROFILE_SCHEMA)
+    key=obj['key'];field=obj['field'];dlg=obj['dialog'];pdf=obj['pdf']
+    require(isinstance(key,str) and bool(re.fullmatch('[0-9a-f]{64}',key)))
+    require(isinstance(field,list) and len(field)==3)
+    require(isinstance(field[0],str) and len(field[0])<=128 and native_edit_class(field[0]) and field[0]==field[0].casefold())
+    require(integer(field[1],-2147483648,2147483647) and isinstance(field[2],list) and len(field[2])<=128 and all(integer(x,-2147483648,2147483647) for x in field[2]))
+    require(isinstance(dlg,list) and len(dlg)==2 and all(isinstance(x,str) and 0<len(x)<=256 for x in dlg))
+    # Existing runtime validation still checks actual ownership and dialog class/process.
+    require(isinstance(pdf,list) and len(pdf)==4 and integer(pdf[0],1,100) and integer(pdf[1],1,pdf[0]) and integer(pdf[2],0,100000) and isinstance(pdf[3],list) and len(pdf[3])<=4096)
+    shape=[]
+    for row in pdf[3]:
+        require(isinstance(row,list) and len(row)==2 and isinstance(row[0],str) and bool(re.fullmatch('[0-9a-f]{16}',row[0])) and integer(row[1],1,100000))
+        shape.append(tuple(row))
+    require(shape==sorted(shape) and len({r[0] for r in shape})==len(shape))
+    return bytes.fromhex(key),(field[0],field[1],tuple(field[2])),tuple(dlg),(pdf[0],pdf[1],pdf[2],tuple(shape))
+
+def profile_encode(key,sig,dlg,ref):
+    if not sig or not dlg or not ref:raise ValueError('ファイル名欄とPDF特徴の両方を学習してください。')
+    obj={'schema':PROFILE_SCHEMA,'key':key.hex(),'field':[sig[0],sig[1],list(sig[2])],'dialog':list(dlg),'pdf':[ref[0],ref[1],ref[2],[list(r) for r in ref[3]]]}
+    profile_decode(obj)
+    return obj
+
+# ExLauncher is the authoritative owner of persistent application settings.
+# Offline registration is an explicit compatibility aid, never a startup write.
+CONFIG_LIMIT=8*1024*1024
+
+def config_section(config):
+    if not isinstance(config,dict):raise ValueError('ExLauncher設定のルートはJSONオブジェクトが必要です。')
+    section=config.get('pdf_downloader',{})
+    if not isinstance(section,dict):raise ValueError('pdf_downloaderの形式が不正です。')
+    if 'enabled' in section and type(section['enabled']) is not bool:raise ValueError('enabledの形式が不正です。')
+    return section
+
+def config_profile(config):
+    section=config_section(config)
+    if section.get('enabled',True) is False:raise ValueError('PDFダウンロード機能は設定で無効です。')
+    obj=section.get('learning')
+    profile_decode(obj)
+    return obj
+
+def merge_config_profile(config,profile):
+    # Do not overwrite unrelated keys, including future PDF settings.
+    key,sig,dlg,ref=profile_decode(profile)
+    section=dict(config_section(config))
+    section.setdefault('enabled',True)
+    section.setdefault('default_save_dir','')
+    section['learning']=profile_encode(key,sig,dlg,ref)
+    return {**config,'pdf_downloader':section}
+
+def config_raw(path):
+    with Path(path).open('rb') as f:raw=f.read(CONFIG_LIMIT+1)
+    return raw,json_decode(raw,CONFIG_LIMIT)
+
+def register_config_profile(path,profile):
+    # Only for an existing local config with ExLauncher stopped. The app's
+    # own settings-save path should be preferred when integrating its GUI.
+    dest=Path(path).resolve(strict=True)
+    if not dest.is_file():raise ValueError('既存の設定JSONを指定してください。')
+    raw,config=config_raw(dest)
+    merged=merge_config_profile(config,profile)
+    data=(json.dumps(merged,ensure_ascii=False,indent=2,allow_nan=False)+'\n').encode('utf-8')
+    if len(data)>CONFIG_LIMIT:raise ValueError('統合後の設定JSONが大きすぎます。')
+    # Backup and staged replacement; check for concurrent changes before commit.
+    tag=uuid.uuid4().hex
+    backup=dest.with_name(dest.name+'.pre-learning-'+tag+'.bak')
+    temp=dest.with_name(dest.name+'.'+tag+'.tmp')
+    try:
+        with temp.open('xb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+        if config_raw(dest)[0]!=raw:raise ValueError('設定が更新されました。ExLauncherを終了して再試行してください。')
+        with backup.open('xb') as f:f.write(raw);f.flush();os.fsync(f.fileno())
+        if config_raw(dest)[0]!=raw:raise ValueError('設定が更新されたため登録を中止しました。')
+        os.replace(temp,dest)
+    finally:
+        if temp.exists():temp.unlink()
+    return backup
+
+def request_decode(obj):
+    if not isinstance(obj,dict) or set(obj)!={'schema','folder','items'} or obj['schema']!=REQUEST_SCHEMA:raise ValueError('保存依頼JSONの形式が不正です。')
+    folder=obj['folder'];items=obj['items']
+    if not isinstance(folder,str) or not folder or len(folder)>32767 or any(ord(x)<32 for x in folder) or not Path(folder).is_absolute():raise ValueError('保存先には絶対パスを指定してください。')
+    if not isinstance(items,list) or not 1<=len(items)<=5:raise ValueError('保存依頼は1～5件です。')
+    lines=[]
+    for item in items:
+        if not isinstance(item,dict) or set(item)!={'name','url'} or not all(isinstance(x,str) and x and not any(ord(ch)<32 for ch in x) for x in item.values()):raise ValueError('図番・URLの形式が不正です。')
+        lines.append(item['name']+'\t'+item['url'])
+    text='\n'.join(lines)
+    urls,names=parse_batch_rows(text,'request')
+    validate_batch_paths(Path(folder),names)
+    return Path(folder),text
+
 class App:
     def __init__(self,root,a):
         self.root=root; self.a=a; a.init_input(); self.folder=None; self.sig=None
@@ -474,7 +625,7 @@ class App:
         self.auto=False;self.auto_deadline=0;self.auto_key=None;self.auto_since=0;self.auto_count=0;self.scan_context=None;self.send_context=None
         self.batch=None;self.batch_phase=None;self.batch_prev=None;self.batch_tab=None;self.batch_token=None;self.batch_existing=set();self.batch_saved=None;self.batch_anchor=None;self.batch_return_deadline=0
         self.foreground_lost_at=None
-        root.title('Drawing UI Inspector v0.16');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
+        root.title('Drawing UI Inspector v0.19');root.geometry('880x880');root.protocol('WM_DELETE_WINDOW',self.close)
         f=ttk.Frame(root,padding=12);f.pack(fill='both',expand=True)
         ttk.Label(f,text='図面連続保存試験（最大5件）',font=('',16,'bold')).pack(anchor='w')
         ttk.Label(f,text='許可されたPDFのみ。専用Edgeウィンドウで前面維持。従来の1件試験も利用可能。',wraplength=750).pack(anchor='w',pady=5)
@@ -485,6 +636,13 @@ class App:
         ttk.Label(f,text='学習中に Ctrl+Shift+S → ファイル名欄をクリック。学習後は保存画面を手動でキャンセル。',wraplength=750).pack(anchor='w')
         ttk.Button(f,text='追加：5秒後に表示済みPDFの特徴を学習',command=self.learn_pdf).pack(anchor='w',pady=5)
         self.pdf_label=tk.StringVar(value='PDF特徴：未学習');ttk.Label(f,textvariable=self.pdf_label).pack(anchor='w')
+        profile_row=ttk.Frame(f);profile_row.pack(fill='x',pady=4)
+        ttk.Button(profile_row,text='学習JSONを書き出す',command=self.export_profile).pack(side='left')
+        ttk.Button(profile_row,text='学習JSONを読み込む',command=self.import_profile).pack(side='left',padx=6)
+        ttk.Button(profile_row,text='保存依頼JSONを開く',command=self.open_request).pack(side='left')
+        config_row=ttk.Frame(f);config_row.pack(fill='x',pady=4)
+        ttk.Button(config_row,text='ExLauncher設定に学習登録',command=self.register_config).pack(side='left')
+        ttk.Button(config_row,text='ExLauncher設定から読込',command=self.import_config).pack(side='left',padx=6)
         ttk.Button(f,text='③ 5秒後にリンク元Edgeを登録・監視開始',command=self.start_watch).pack(anchor='w',pady=5)
         ttk.Label(f,text='元のリンクページを前面にして登録。登録後、BASELINE_READY が出てから図面リンクをクリック。候補判定は保存許可ではありません。',wraplength=750).pack(anchor='w')
         ttk.Button(f,text='④ PDF表示確認済み → 5秒後に自動保存',command=self.arm).pack(anchor='w',pady=5)
@@ -496,7 +654,81 @@ class App:
         ttk.Button(row,text='ログTXT保存',command=self.save_log).pack(side='left')
         self.status=tk.StringVar(value='試験保存先を選択してください');ttk.Label(f,textvariable=self.status,wraplength=750).pack(anchor='w',pady=5)
         self.box=tk.Text(f,state='disabled',wrap='word');self.box.pack(fill='both',expand=True)
-        self.log('START v0.16');self.root.after(150,self.probe_tick)
+        self.log('START v0.19');self.root.after(150,self.probe_tick)
+    def profile_idle(self):
+        return not (self.busy or self.auto or self.batch is not None or self.ref_due is not None)
+    def export_profile(self):
+        if not self.profile_idle():return
+        try:obj=profile_encode(self.probe_key,self.sig,self.dialog_sig,self.ref)
+        except ValueError as e:messagebox.showerror('学習JSON',str(e));return
+        p=filedialog.asksaveasfilename(defaultextension='.json',initialfile='DrawingProfile.json',filetypes=[('JSON','*.json')])
+        if not p:return
+        try:
+            dest=Path(p);temp=dest.with_name(dest.name+'.'+uuid.uuid4().hex+'.tmp')
+            try:
+                with temp.open('x',encoding='utf-8') as f:json.dump(obj,f,ensure_ascii=False,indent=2)
+                os.replace(temp,dest)
+            finally:
+                if temp.exists():temp.unlink()
+        except OSError:messagebox.showerror('学習JSON','書き出しに失敗しました。');return
+        self.log('PROFILE_EXPORTED')
+    def load_profile(self,path):
+        if not self.profile_idle():raise ValueError('処理中は学習JSONを変更できません。')
+        self.apply_profile(json_read(path))
+    def apply_profile(self,obj):
+        if not self.profile_idle():raise ValueError('処理中は学習JSONを変更できません。')
+        key,sig,dlg,ref=profile_decode(obj)
+        # Old worker has a different hash key; stop before replacing it.
+        self.watch=False;self.serial+=1;self.stop_probe();self.target=None;self.send_context=None
+        self.tab_baseline=None;self.tab_previous=None;self.tab_stable=0;self.reported=False;self.reset_auto_stability()
+        self.probe_key=key;self.sig=sig;self.dialog_sig=dlg;self.ref=ref
+        self.learn_label.set('学習済み（JSON読込）');self.pdf_label.set('PDF特徴：学習済み（JSON読込）')
+        self.status.set('学習JSONを読み込みました。専用Edgeを使用してください。');self.log('PROFILE_LOADED')
+    def import_profile(self):
+        if not self.profile_idle():return
+        p=filedialog.askopenfilename(filetypes=[('JSON','*.json')])
+        if not p:return
+        try:self.load_profile(p)
+        except (OSError,ValueError,UnicodeError):messagebox.showerror('学習JSON','読み込みに失敗しました。形式・ファイルを確認してください。')
+    def load_config(self,path):
+        if not self.profile_idle():raise ValueError('処理中は設定を変更できません。')
+        _,config=config_raw(path)
+        self.apply_profile(config_profile(config))
+        folder=config_section(config).get('default_save_dir','')
+        self.folder=None;self.folder_label.set('未選択')
+        if isinstance(folder,str) and folder and not any(ord(ch)<32 for ch in folder):
+            p=Path(folder)
+            if p.is_absolute() and p.is_dir():
+                self.folder=p;self.folder_label.set(str(p))
+        self.log('EXLAUNCHER_CONFIG_LOADED')
+    def import_config(self):
+        if not self.profile_idle():return
+        p=filedialog.askopenfilename(title='ExLauncherの設定JSON',filetypes=[('JSON','*.json')])
+        if not p:return
+        try:self.load_config(p)
+        except (OSError,ValueError,UnicodeError) as e:messagebox.showerror('ExLauncher設定','読込失敗：学習登録・有効設定・ファイルを確認してください。')
+    def register_config(self):
+        if not self.profile_idle():return
+        try:obj=profile_encode(self.probe_key,self.sig,self.dialog_sig,self.ref)
+        except ValueError as e:messagebox.showerror('学習登録',str(e));return
+        p=filedialog.askopenfilename(title='既存のExLauncher設定JSON（ExLauncher終了後）',filetypes=[('JSON','*.json')])
+        if not p:return
+        if not messagebox.askyesno('学習登録','ExLauncherを完全に終了しましたか？\n選んだ既存の設定JSONの学習項目を更新します。元の設定はバックアップします。\n他の設定項目は保持します。\n'+p):return
+        try:backup=register_config_profile(p,obj)
+        except (OSError,ValueError,UnicodeError):messagebox.showerror('学習登録','登録に失敗しました。設定JSONの形式・使用状況・書き込み権限を確認してください。');return
+        self.log('EXLAUNCHER_CONFIG_REGISTERED')
+        messagebox.showinfo('学習登録','登録完了。元の設定のバックアップ：\n'+str(backup))
+    def load_request(self,path):
+        if not self.profile_idle():raise ValueError('処理中は保存依頼を変更できません。')
+        if not self.sig or not self.ref:raise ValueError('先に学習JSONを読み込んでください。')
+        folder,text=request_decode(json_read(path))
+        self.folder=folder;self.folder_label.set(str(folder));self.log('REQUEST_LOADED');self.batch_setup(text)
+    def open_request(self):
+        if not self.profile_idle():return
+        p=filedialog.askopenfilename(filetypes=[('JSON','*.json')])
+        if not p:return
+        try:self.load_request(p)
+        except (OSError,ValueError,UnicodeError):messagebox.showerror('保存依頼','読み込みに失敗しました。学習JSON・保存先・図番・URL・同名ファイルを確認してください。')
     def close(self):
         self.watch=False;self.stop_probe();self.root.destroy()
     def stop_probe(self):
@@ -649,20 +881,25 @@ class App:
                 self.reported=True;self.log('PDF_CANDIDATE stable=3 (読込完了の保証なし)');self.status.set('PDF候補を検出。安定待ち中。' if self.auto else 'PDF候補を検出。目的の図面・表示完了を確認して④を実行してください。')
         else:self.tab_stable=0;self.reported=False
         if self.auto:self.auto_scan(snap,selected,state)
-    def batch_setup(self):
+    def batch_setup(self,prefill=None):
         if self.busy or self.auto or self.batch is not None:return
         if not self.folder or not self.sig or not self.ref:
             self.finish('ABORT NEED_FOLDER_FIELD_PDF_REFERENCE');return
-        win=tk.Toplevel(self.root);win.title('連続保存試験');win.geometry('680x320');win.transient(self.root);win.grab_set()
+        win=tk.Toplevel(self.root);win.title('連続保存試験');win.geometry('760x420');win.transient(self.root);win.grab_set()
         f=ttk.Frame(win,padding=12);f.pack(fill='both',expand=True)
-        ttk.Label(f,text='元の図面リンクを1行ずつ（1～5件）。図面の一括保存が許可されていることを確認してください。',wraplength=630).pack(anchor='w')
+        ttk.Label(f,text='1行につき「URLのみ」または「図番（ファイル名）＋Tab＋URL」（1～5件）。Excelの2列をそのまま貼り付けできます。',wraplength=710).pack(anchor='w')
+        ttk.Label(f,text='例：ABC-001  [Tab]  http://server/drawing/001   ※ [Tab] は実際のタブ文字',wraplength=710).pack(anchor='w',pady=4)
         box=tk.Text(f,height=7,wrap='none');box.pack(fill='both',expand=True,pady=8)
+        if prefill is not None:box.insert('1.0',prefill)
         ttk.Label(f,text='専用Edgeウィンドウを用意し、5秒以内に前面にしてください。保存済みタブは残し、元タブに直接切り替えて次に進みます。処理中は操作しないでください。',wraplength=630).pack(anchor='w')
         def start():
-            try:urls=parse_links(box.get('1.0','end'))
-            except ValueError as e:messagebox.showerror('URL',str(e),parent=win);return
-            if not messagebox.askokcancel('連続保存試験','登録した順番で正規の閲覧・スタンプ処理を通し保存します。\n図面の一致・全ページの読み込みは保証されません。保存結果は手動で確認してください。\n失敗時は停止します。実行しますか？',parent=win):return
-            win.destroy();self.batch={'urls':urls,'index':0,'run':uuid.uuid4().hex[:12]};self.batch_phase='baseline';self.batch_saved=None;self.batch_anchor=None;self.begin_watch(True)
+            run=uuid.uuid4().hex[:12]
+            try:
+                urls,names=parse_batch_rows(box.get('1.0','end'),run)
+                validate_batch_paths(self.folder,names)
+            except (ValueError,OSError) as e:messagebox.showerror('登録内容',str(e) if isinstance(e,ValueError) else '保存先を確認できません。',parent=win);return
+            if not messagebox.askokcancel('連続保存試験',f'{len(urls)}件を登録した順番で保存します。既存ファイルは上書きしません。\n図番とURLの対応・全ページの読み込み・スタンプは保存後に確認してください。\n一括保存が許可されている場合のみ実行してください。失敗時は停止します。\n実行しますか？',parent=win):return
+            win.destroy();self.batch={'urls':urls,'names':names,'index':0,'run':run};self.batch_phase='baseline';self.batch_saved=None;self.batch_anchor=None;self.begin_watch(True)
         ttk.Button(f,text='開始（5秒後に専用Edgeを登録）',command=start).pack(anchor='e',pady=8)
     def batch_keys(self,keys):
         a=self.a;h=self.target[0]
@@ -805,7 +1042,7 @@ class App:
         self.serial+=1;self.watch=False;self.auto=False;self.send_context=None;self.target=None;self.ref_due=None;self.stop_probe();self.finish('CANCEL (送信済み操作は取り消しません)')
     def copy(self):self.root.clipboard_clear();self.root.clipboard_append(''.join(self.logs))
     def save_log(self):
-        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v016_log.txt',filetypes=[('Text','*.txt')]);
+        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v019_log.txt',filetypes=[('Text','*.txt')]);
         if p:
             try:Path(p).write_text(''.join(self.logs),encoding='utf-8-sig')
             except OSError:messagebox.showerror('ログ','保存できませんでした')
@@ -900,12 +1137,12 @@ class App:
                 if time.monotonic()>=deadline:self.log(f'CONTROLS learned={len(ed)} save={len(bt)}');self.finish('ABORT CONTROLS_NOT_FOUND');return
                 self.later(300,ready);return
             self.log('CONTROLS learned=1 save=1');edit,button=ed[0],bt[0];ei,bi=a.ident(edit),a.ident(button)
-            path=self.folder/(f"DrawingBatch_{self.batch['run']}_{self.batch['index']+1:03d}.pdf" if self.batch else 'DrawingTest_'+uuid.uuid4().hex+'.pdf')
-            if path.exists() or not self.folder.is_dir() or not valid() or not a.u.IsChild(h,edit) or not a.u.IsChild(h,button):self.finish('ABORT PRE_INPUT_CHECK');return
+            path=self.folder/(self.batch['names'][self.batch['index']] if self.batch else 'DrawingTest_'+uuid.uuid4().hex+'.pdf')
+            if path.exists() or path.is_symlink() or not self.folder.is_dir() or not valid() or not a.u.IsChild(h,edit) or not a.u.IsChild(h,button):self.finish('ABORT PRE_INPUT_CHECK');return
             ok,res,err=a.set_text(edit,str(path));self.log(f'SETTEXT accepted={int(ok)} error={err}')
             match=ok and a.read_text(edit)==str(path);self.log('READBACK match='+str(int(match)))
             if not match:self.finish('ABORT FILENAME_NOT_SET');return
-            if not valid() or a.ident(edit)!=ei or a.ident(button)!=bi or not a.u.IsChild(h,button) or not a.u.IsWindowEnabled(button) or path.exists():self.finish('ABORT PRE_CLICK_CHECK');return
+            if not valid() or a.ident(edit)!=ei or a.ident(button)!=bi or not a.u.IsChild(h,button) or not a.u.IsWindowEnabled(button) or path.exists() or path.is_symlink():self.finish('ABORT PRE_CLICK_CHECK');return
             ok=a.u.PostMessageW(button,0x00F5,0,0);self.log('CLICK accepted='+str(int(bool(ok))))
             if not ok:self.finish('RESULT CLICK_REJECTED');return
             self.verify(path,h)
@@ -1024,11 +1261,100 @@ def self_test():
     try:app.foreground_gate(36)
     except AssertionError as e:assert 'FOREGROUND_TIMEOUT' in str(e)
     else:raise AssertionError('late return accepted')
-    print('Basic, two-item transition and foreground pause/return/timeout checks passed')
+    # Filename / Excel paste tests (no Windows UI required).
+    urls,names=parse_batch_rows('ABC-001\thttp://host/a\nABC-002.PDF\thttps://host/b\nhttp://host/c','run')
+    assert urls==['http://host/a','https://host/b','http://host/c']
+    assert names==['ABC-001.pdf','ABC-002.PDF','DrawingBatch_run_003.pdf']
+    assert normalize_filename('配管図-001')=='配管図-001.pdf'
+    for invalid in ('../x','a/b','a\\b','C:foo','NUL','CON.pdf','COM1.foo','LPT²','a.','a?.pdf','.pdf','x'*121,'a\x00b'):
+        try:normalize_filename(invalid)
+        except ValueError:pass
+        else:raise AssertionError('unsafe filename accepted')
+    for invalid in ('A\thttp://host/a\na.pdf\thttp://host/b','A\thttp://host/a\nB\thttp://host/a','A\t','A\tB\thttp://host/a'):
+        try:parse_batch_rows(invalid,'run')
+        except ValueError:pass
+        else:raise AssertionError('invalid batch accepted')
+    with tempfile.TemporaryDirectory() as d:
+        folder=Path(d);validate_batch_paths(folder,names)
+        (folder/names[1]).write_bytes(b'existing')
+        try:validate_batch_paths(folder,names)
+        except ValueError:pass
+        else:raise AssertionError('existing file accepted')
+        assert (folder/names[1]).read_bytes()==b'existing'
+    # Learning survives restart: JSON arrays are restored to tuples and the
+    # class fingerprint uses exactly the same keyed digest after reload.
+    key=b'z'*32;cl=hashlib.blake2b(repr('avpageview').encode(),key=key,digest_size=8).hexdigest()
+    field=('edit',123,(4,8));dlg=('#32770','acrord32.exe');ref=(1,1,1,((cl,2),))
+    obj=profile_encode(key,field,dlg,ref)
+    assert profile_decode(json.loads(json.dumps(obj)))==(key,field,dlg,ref)
+    assert learned_fields([r],profile_decode(obj)[1])==[5]
+    for change in ({'schema':'wrong'},{'key':'00'},{'field':['button',1,[]]},{'pdf':[1,2,1,[]]},{'pdf':[1,1,1,[[cl,1],[cl,2]]]},{'extra':1}):
+        try:profile_decode({**obj,**change})
+        except ValueError:pass
+        else:raise AssertionError('invalid profile accepted')
+    with tempfile.TemporaryDirectory() as d:
+        request={'schema':REQUEST_SCHEMA,'folder':d,'items':[{'name':'図番001','url':'http://host/a'}]}
+        folder,text=request_decode(request);assert folder==Path(d) and text=='図番001\thttp://host/a'
+        for bad in ({**request,'folder':'relative'}, {**request,'items':[{'name':'x\ny','url':'http://host/a'}]}, {**request,'items':[{'name':'x','url':'file:///x'}]}):
+            try:request_decode(bad)
+            except ValueError:pass
+            else:raise AssertionError('invalid request accepted')
+        f=Path(d)/'profile.json';f.write_text(json.dumps(obj),encoding='utf-8');assert profile_decode(json_read(f))==(key,field,dlg,ref)
+        f.write_text('{"key":1,"key":2}',encoding='utf-8')
+        try:json_read(f)
+        except ValueError:pass
+        else:raise AssertionError('duplicate keys accepted')
+    # ExLauncher integration: preserve every unrelated value and the original bytes.
+    import copy
+    config={'launcher':{'items':[1,2]},'pdf_downloader':{'enabled':True,'default_save_dir':'','custom':7}}
+    original=copy.deepcopy(config)
+    merged=merge_config_profile(config,obj)
+    assert config==original and merged['launcher']==original['launcher']
+    assert merged['pdf_downloader']['custom']==7
+    assert profile_decode(config_profile(merged))==(key,field,dlg,ref)
+    assert merge_config_profile(merged,obj)==merged
+    assert merge_config_profile({'x':1},obj)['x']==1
+    for bad in ([],{'pdf_downloader':[]},{'pdf_downloader':{'enabled':'yes'}}):
+        try:merge_config_profile(bad,obj)
+        except ValueError:pass
+        else:raise AssertionError('invalid config accepted')
+    for bad in ({},{'pdf_downloader':{'learning':obj,'enabled':False}}):
+        try:config_profile(bad)
+        except ValueError:pass
+        else:raise AssertionError('invalid or disabled config accepted')
+    with tempfile.TemporaryDirectory() as d:
+        p=Path(d)/'settings.json';raw=json.dumps(config,ensure_ascii=False).encode('utf-8-sig');p.write_bytes(raw)
+        bak=register_config_profile(p,obj)
+        assert bak.read_bytes()==raw
+        assert config_raw(p)[1]==merged
+        assert not list(Path(d).glob('*.tmp'))
+        p.write_text('{"x":1,"x":2}',encoding='utf-8');before=p.read_bytes()
+        try:register_config_profile(p,obj)
+        except ValueError:pass
+        else:raise AssertionError('duplicate config keys accepted')
+        assert p.read_bytes()==before
+    print('ExLauncher config merge, round-trip, backup, validation passed')
+    print('Profile round-trip and request validation passed')
+    print('Existing transition/foreground checks and filename/paste/collision checks passed')
 
 if __name__=='__main__':
     mp.freeze_support()
     if '--self-test' in sys.argv:self_test()
     else:
         if sys.platform!='win32':raise SystemExit('Windows only')
-        root=tk.Tk();App(root,SaveAPI());root.mainloop()
+        parser=argparse.ArgumentParser(description='Drawing UI Inspector v'+VERSION)
+        learning=parser.add_mutually_exclusive_group()
+        learning.add_argument('--profile',type=Path,help='従来の学習JSONのパス')
+        learning.add_argument('--config',type=Path,help='ExLauncher設定JSONのパス（読込専用）')
+        parser.add_argument('--request',type=Path,help='保存依頼JSONのパス（確認画面を表示）')
+        args=parser.parse_args()
+        root=tk.Tk();app=App(root,SaveAPI())
+        def startup():
+            try:
+                if args.profile:app.load_profile(args.profile)
+                if args.config:app.load_config(args.config)
+                if args.request:app.load_request(args.request)
+            except (OSError,ValueError,UnicodeError):
+                app.log('STARTUP_IMPORT_FAILED');messagebox.showerror('起動時の読込','学習JSON・保存依頼JSON・保存先を確認してください。')
+        if args.profile or args.config or args.request:root.after(200,startup)
+        root.mainloop()
