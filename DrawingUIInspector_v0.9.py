@@ -5,7 +5,7 @@ from ctypes import wintypes as w
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.8'
+VERSION = '0.9'
 ALLOWED = {'msedge.exe','iexplore.exe','acrord32.exe','acrobat.exe'}
 KEYS = [(0x11,False),(0x10,False),(0x53,False),(0x53,True),(0x10,True),(0x11,True)]
 
@@ -142,6 +142,19 @@ def select_controls(rows):
     buttons=[r[0] for r in rows if r[1].casefold()=='button' and r[2]==1 and r[4] and r[5]]
     return edits,buttons
 
+def native_edit_class(cls):
+    return cls.casefold() == 'edit' or cls.casefold().startswith('richedit')
+
+def manual_edit(rows, focused):
+    # Only accept the explicitly focused native edit within the verified dialog.
+    return next((r[0] for r in rows if r[0] == focused and native_edit_class(r[1]) and r[4] and r[5]), None)
+
+def safe_class(cls):
+    # Report control classes, never window titles or field contents.
+    k=cls.casefold()
+    if native_edit_class(cls):return 'EDIT' if k=='edit' else 'RICHEDIT'
+    return {'directuihwnd':'DIRECTUI','duiviewwndclassname':'DUIVIEW','combobox':'COMBOBOX','comboboxex32':'COMBOBOXEX','button':'BUTTON','#32770':'DIALOG','shelldll_defview':'SHELLVIEW','ctrlnotifysink':'NOTIFY','syslistview32':'LISTVIEW'}.get(k,'OTHER')
+
 def pdf_state(path):
     try:
         with open(path,'rb') as f:
@@ -191,14 +204,16 @@ class SaveAPI(API):
 
 class SaveApp:
     def __init__(self,root,a):
-        self.root=root;self.a=a;self.identity=None;self.folder=None;self.busy=False;self.serial=0;self.logs=[]
-        root.title('Drawing UI Inspector v0.8 - 保存ダイアログ試験');root.geometry('760x520')
+        self.root=root;self.a=a;self.identity=None;self.manual_identity=None;self.folder=None;self.busy=False;self.serial=0;self.logs=[]
+        root.title('Drawing UI Inspector v0.9 - 保存ダイアログ試験');root.geometry('790x580')
         f=ttk.Frame(root,padding=12);f.pack(fill='both',expand=True)
         ttk.Label(f,text='保存ダイアログの直接操作試験',font=('',16,'bold')).pack(anchor='w')
         ttk.Label(f,text='既に開いたスタンプ付きPDFを1枚だけ試験保存します。既存ファイルは上書きしません。',wraplength=720).pack(anchor='w',pady=6)
         ttk.Button(f,text='① 試験保存先フォルダを選択',command=self.choose).pack(anchor='w')
         self.folder_status=tk.StringVar(value='未選択');ttk.Label(f,textvariable=self.folder_status,wraplength=720).pack(anchor='w')
-        ttk.Button(f,text='② 5秒後に保存ダイアログ取得',command=self.capture).pack(anchor='w',pady=5)
+        ttk.Button(f,text='② 7秒後にダイアログ・ファイル名欄取得',command=self.capture).pack(anchor='w',pady=5)
+        ttk.Label(f,text='取得待機中に保存画面を開き、「ファイル名」欄の中をクリックしてください。検索欄やフォルダ欄は指定しないでください。',wraplength=750).pack(anchor='w')
+        ttk.Button(f,text='②補助 7秒後にファイル名欄だけ再取得',command=self.recapture_field).pack(anchor='w',pady=3)
         row=ttk.Frame(f);row.pack(fill='x',pady=5)
         ttk.Button(row,text='③ 5秒後に直接保存（前面）',command=lambda:self.arm('FRONT')).pack(side='left')
         ttk.Button(row,text='③ 直接保存（背面）',command=lambda:self.arm('BACK')).pack(side='left',padx=6)
@@ -208,12 +223,12 @@ class SaveApp:
         row=ttk.Frame(f);row.pack(fill='x',pady=5)
         ttk.Button(row,text='ログコピー',command=self.copy).pack(side='left')
         ttk.Button(row,text='ログTXT保存',command=self.save_log).pack(side='left',padx=6)
-        self.log('START v0.8')
+        self.log('START v0.9')
     def log(self,s):
         line=time.strftime('%H:%M:%S')+' '+s+'\n';self.logs.append(line);self.box.config(state='normal');self.box.insert('end',line);self.box.see('end');self.box.config(state='disabled')
     def copy(self):self.root.clipboard_clear();self.root.clipboard_append(''.join(self.logs))
     def save_log(self):
-        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v08_log.txt',filetypes=[('Text','*.txt')])
+        p=filedialog.asksaveasfilename(defaultextension='.txt',initialfile='DrawingUIInspector_v09_log.txt',filetypes=[('Text','*.txt')])
         if p:
             try:Path(p).write_text(''.join(self.logs),encoding='utf-8-sig')
             except OSError:messagebox.showerror('ログ','保存できませんでした')
@@ -227,17 +242,40 @@ class SaveApp:
         if p:self.folder=Path(p);self.folder_status.set(p)
     def capture(self):
         if self.busy:return
-        self.identity=None;self.busy=True;self.serial+=1
-        self.status.set('5秒以内にPDF上で Ctrl+Shift+S を押し、保存ダイアログを前面にしてください')
-        self.later(5000,self.capture_now)
+        self.identity=None;self.manual_identity=None;self.busy=True;self.serial+=1
+        self.status.set('7秒以内に保存画面を前面にし、ファイル名の入力欄の中をクリックしてください')
+        self.later(7000,self.capture_now)
     def capture_now(self):
         a=self.a;h=a.u.GetForegroundWindow()
         if not a.known_dialog(h):self.finish('CAPTURE_FAILED NOT_VERIFIED_SAVE_DIALOG');return
         self.identity=a.ident(h);self.title=a.title(h)
         self.log('CAPTURE_OK classic='+str(int(a.cls(h)=='#32770')))
-        rows=a.rows(h);ed,bt=select_controls(rows)
-        self.log(f'CONTROLS children={len(rows)} filename={len(ed)} save={len(bt)}')
-        self.finish('READY' if len(ed)==len(bt)==1 else 'RESULT CONTROLS_NOT_UNIQUE')
+        self.inspect_fields(h)
+    def recapture_field(self):
+        if self.busy:return
+        if not self.valid():self.finish('ABORT DIALOG_MISSING');return
+        self.manual_identity=None;self.busy=True;self.serial+=1
+        self.status.set('7秒以内に同じ保存ダイアログのファイル名欄をクリックしてください')
+        def go():
+            h=self.valid()
+            if not h or self.a.u.GetForegroundWindow()!=h:self.finish('ABORT DIALOG_NOT_FRONT');return
+            self.inspect_fields(h)
+        self.later(7000,go)
+    def inspect_fields(self,h):
+        a=self.a;rows=a.rows(h);ed,bt=select_controls(rows)
+        focus=a.focused(h);hit=a.hit(h)
+        visible_edits=[r for r in rows if native_edit_class(r[1]) and r[4] and r[5]]
+        self.log(f'CONTROLS children={len(rows)} filename={len(ed)} save={len(bt)} native_edits={len(visible_edits)}')
+        for i,r in enumerate(visible_edits):
+            self.log(f'EDIT E{i+1} id={r[2]} ancestors={list(r[3])} focused={int(r[0]==focus)} hit={int(r[0]==hit)}')
+        self.log(f'FOCUS class={safe_class(a.cls(focus)) if focus else "NONE"} HIT class={safe_class(a.cls(hit)) if hit else "NONE"}')
+        chosen=manual_edit(rows,focus)
+        # An explicit click on the file-name field is required for the manual mapping.
+        # Never silently choose a search/address edit just because it is unique.
+        if chosen and hit==chosen:
+            self.manual_identity=a.ident(chosen)
+        self.log('MANUAL_FIELD registered='+str(int(bool(self.manual_identity))))
+        self.finish('READY' if len(bt)==1 and (len(ed)==1 or self.manual_identity) else 'RESULT CONTROLS_NOT_UNIQUE')
     def valid(self):
         a=self.a
         if not self.identity:return None
@@ -247,7 +285,7 @@ class SaveApp:
     def arm(self,mode):
         if self.busy:return
         if not self.folder or not self.valid():self.finish('ABORT FOLDER_OR_DIALOG_MISSING');return
-        if not messagebox.askokcancel('1枚の試験保存','指定フォルダに一意の試験用PDFを保存します。上書きは行いません。\n'+('OK後5秒以内に対象の保存ダイアログを前面に戻してください。' if mode=='FRONT' else 'OK後、Inspectorを前面にしたままにしてください。')):return
+        if not messagebox.askokcancel('1枚の試験保存','指定フォルダに一意の試験用PDFを保存します。上書きは行いません。\n手動指定の場合、選んだ欄が必ずファイル名欄であることを確認してください。\n'+('OK後5秒以内に対象の保存ダイアログを前面に戻してください。' if mode=='FRONT' else 'OK後、Inspectorを前面にしたままにしてください。')):return
         self.serial+=1;self.busy=True;self.status.set('5秒後に1回だけ保存操作を実行します')
         self.later(5000,lambda:self.execute(mode))
     def execute(self,mode):
@@ -256,7 +294,13 @@ class SaveApp:
         fg=a.u.GetForegroundWindow()
         if (mode=='FRONT' and fg!=h) or (mode=='BACK' and fg==h):self.finish('ABORT WRONG_STATE');return
         self.log('TEST '+mode)
-        ed,bt=select_controls(a.rows(h))
+        rows=a.rows(h);ed,bt=select_controls(rows)
+        if self.manual_identity:
+            candidate=self.manual_identity[0]
+            if a.ident(candidate)!=self.manual_identity or manual_edit(rows,candidate)!=candidate:
+                self.finish('ABORT MANUAL_FIELD_CHANGED');return
+            ed=[candidate]
+        self.log('FIELD mode='+('MANUAL' if self.manual_identity else 'STANDARD'))
         if len(ed)!=1 or len(bt)!=1:self.finish('ABORT CONTROLS_NOT_UNIQUE');return
         edit,button=ed[0],bt[0];ei,bi=a.ident(edit),a.ident(button)
         # Generate a fresh destination; no overwrite dialogue is ever confirmed.
@@ -301,7 +345,15 @@ def self_test():
         p.write_bytes(b'%PDF-1.7\n%%EOF\n');assert pdf_state(p)[1:]==(True,True)
         p.write_bytes(b'%PDF-1.7\npartial');assert pdf_state(p)[1:]==(True,False)
         p.write_bytes(b'html');assert pdf_state(p)[1:]==(False,False)
-    print('9 basic checks passed')
+    rows=[(5,'Edit',123,(),True,True),(6,'Edit',124,(),True,True),(7,'Button',1,(),True,True)]
+    assert select_controls(rows)==([],[7])
+    assert manual_edit(rows,6)==6
+    assert manual_edit(rows,7) is None
+    assert manual_edit([(5,'Edit',123,(),False,True)],5) is None
+    assert manual_edit([(5,'Edit',123,(),True,False)],5) is None
+    assert native_edit_class('RichEdit20W') and not native_edit_class('DirectUIHWND')
+    assert safe_class('DirectUIHWND')=='DIRECTUI' and safe_class('unrecognized')=='OTHER'
+    print('16 basic checks passed')
 
 if __name__=='__main__':
     if '--self-test' in sys.argv:self_test()
