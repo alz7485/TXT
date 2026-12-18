@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.5 Python-only, Windows. Local diagnostics only.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.5_Python.py
+"""MSHTML Probe v0.6 Python-only, Windows. Local diagnostics only.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.6_Python.py
 No C# / .NET / pywin32 / comtypes. No corporate URL input, no policy changes.
 """
 import ctypes as C
@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-VERSION = '0.5 Python'
+VERSION = '0.6 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -91,6 +91,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             valid=(self.path in ('/post3','/post4') and len(b)==n and parse_qs(b.decode('ascii'),keep_blank_values=True)=={'probe':['local-test']})
         except (ValueError,UnicodeError,OSError): valid=False
         self.server.trace('LOCAL_POST_VALID='+str(int(valid)))
+        if valid: self.server.post_ok.set()
         if not valid: self.html('POST INVALID',400); return
         self.html(HTML4B if self.path=='/post4' else '<h2>STAGE 3: POST OK</h2>')
 
@@ -216,7 +217,8 @@ class Sink:
             app.root.after_idle(child.show)
         elif d in (252,259) and len(a)==2:
             app.trace(prefix+('DOC_COMPLETE' if d==259 else 'NAV_COMPLETE')+' '+app.route(vstr(a[1])))
-            if d==259: app.root.after_idle(self.b.docmode)
+            # No Tk calls or follow-up COM queries from DocumentComplete.
+            # Manual DOCMODE inspection is isolated from navigation.
         elif d==271: app.trace(prefix+'NAV_ERROR')
         elif d==263: self.cancel(a,1); app.trace(prefix+'WINDOW_CLOSE_REQUEST')
         elif d in (106,104): app.trace(prefix+('DOWNLOAD_BEGIN' if d==106 else 'DOWNLOAD_COMPLETE'))
@@ -248,14 +250,26 @@ class Browser:
         if self.closed or not self.disp: return
         w=self.app.win; doc=None; mode=None
         try:
+            self.app.trace('DOCMODE_BEGIN W%d'%self.id)
+            self.app.trace('DOCMODE_DOCUMENT_GET_BEGIN W%d'%self.id)
             doc=w.prop(self.disp,'Document')
+            self.app.trace('DOCMODE_DOCUMENT_GET_RETURN W%d vt=%d'%(self.id,doc.vt))
             if doc.vt==VT_DISPATCH and doc.v.ptr:
+                self.app.trace('DOCMODE_MODE_GET_BEGIN W%d'%self.id)
                 mode=w.prop(doc.v.ptr,'documentMode')
+                self.app.trace('DOCMODE_MODE_GET_RETURN W%d vt=%d'%(self.id,mode.vt))
                 self.app.trace('DOCMODE W%d documentMode=%s'%(self.id,str(mode.v.i4) if mode.vt==VT_I4 else 'unknown'))
         except Exception: self.app.trace('DOCMODE W%d unavailable'%self.id)
         finally:
-            if mode is not None: w.auto.VariantClear(C.byref(mode))
-            if doc is not None: w.auto.VariantClear(C.byref(doc))
+            if mode is not None:
+                self.app.trace('DOCMODE_MODE_CLEAR_BEGIN W%d'%self.id)
+                w.auto.VariantClear(C.byref(mode))
+                self.app.trace('DOCMODE_MODE_CLEAR_RETURN W%d'%self.id)
+            if doc is not None:
+                self.app.trace('DOCMODE_DOCUMENT_CLEAR_BEGIN W%d'%self.id)
+                w.auto.VariantClear(C.byref(doc))
+                self.app.trace('DOCMODE_DOCUMENT_CLEAR_RETURN W%d'%self.id)
+            self.app.trace('DOCMODE_END W%d'%self.id)
     def close(self):
         if self.closed: return
         self.closed=True; w=self.app.win
@@ -269,13 +283,17 @@ class Browser:
 
 class App:
     def __init__(self,root,log):
-        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0
+        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False
         root.title('MSHTML Probe v'+VERSION+' - ローカル診断'); root.geometry('810x500'); root.protocol('WM_DELETE_WINDOW',self.quit)
         panel=ttk.Frame(root,padding=10); panel.pack(fill='x'); self.choice=tk.StringVar(value='1: ブラウザ生成のみ')
         ttk.Label(panel,text='ローカル試験（社内URLは使いません）').pack(anchor='w')
-        ttk.Combobox(panel,state='readonly',textvariable=self.choice,values=['1: ブラウザ生成のみ','2: ローカルHTML','3: COM基本 + 同一窓POST','4: COM + 別窓POST'],width=35).pack(side='left',padx=3,pady=8)
+        ttk.Combobox(panel,state='readonly',textvariable=self.choice,values=['1: ブラウザ生成のみ','2: ローカルHTML','3A: 同一窓POST（COMイベントなし）','3B: 同一窓POST（COMイベントあり）','4: COM + 別窓POST'],width=35).pack(side='left',padx=3,pady=8)
         ttk.Button(panel,text='試験開始',command=self.run).pack(side='left',padx=3); ttk.Button(panel,text='停止',command=self.stop).pack(side='left',padx=3)
         ttk.Button(panel,text='ログコピー',command=self.copy).pack(side='left',padx=3)
+        controls=ttk.Frame(root,padding=(10,0)); controls.pack(fill='x')
+        self.status=tk.StringVar(value='試験を選択してください')
+        ttk.Label(controls,textvariable=self.status).pack(side='left')
+        self.mode_button=ttk.Button(controls,text='文書モードを別途調査',command=self.manual_docmode,state='disabled'); self.mode_button.pack(side='right')
         self.text=tk.Text(root,wrap='none',font=('Consolas',10)); self.text.pack(fill='both',expand=True,padx=10,pady=5)
         ttk.Label(root,text='ログ: startup_diag.txt（EXEと同じフォルダ）').pack(anchor='w',padx=10,pady=5)
         self.trace('APP_READY arch=%d'%(C.sizeof(P)*8)); root.after(150,self.refresh)
@@ -288,6 +306,19 @@ class App:
             if len(raw)!=self.shown: self.text.delete('1.0','end'); self.text.insert('end',raw); self.text.see('end'); self.shown=len(raw)
         except OSError: pass
         self.root.after(200,self.refresh)
+    def check_post(self,token):
+        if token!=self.test_token or not self.server or self.stage not in (3,4): return
+        if self.server.post_ok.is_set() and not self.post_reported:
+            self.post_reported=True
+            self.trace('POST_SERVER_CONFIRMED '+self.test_kind)
+            self.status.set('POST受信・内容一致。画面表示を確認してください')
+            if self.stage==3: self.mode_button.configure(state='normal')
+        self.root.after(300,lambda: self.check_post(token))
+    def manual_docmode(self):
+        if not self.browsers: return
+        if not messagebox.askyesno('追加調査','文書モード取得は別のCOM試験です。異常終了する可能性があります。実行しますか？'): return
+        self.trace('MANUAL_DOCMODE_REQUEST')
+        self.browsers[0].docmode()
     def copy(self):
         self.root.clipboard_clear(); self.root.clipboard_append(self.text.get('1.0','end-1c'))
     def route(self,u):
@@ -304,7 +335,7 @@ class App:
             self.trace('BROWSER_CREATE_FAILED'); raise
         return b
     def run(self):
-        self.stop(); self.stage=int(self.choice.get()[0]); self.trace('LOCAL_TEST_START stage=%d'%self.stage)
+        self.stop(); self.test_kind=self.choice.get().split(':',1)[0]; self.stage=int(self.test_kind[0]); self.post_reported=False; self.status.set('試験中 '+self.test_kind); self.trace('LOCAL_TEST_START stage='+self.test_kind)
         try:
             if self.win is None:
                 self.trace('ATL_LOAD_BEGIN'); w=Win()
@@ -313,15 +344,20 @@ class App:
                     w.close(); raise
                 self.win=w; self.trace('ATL_INIT_OK')
             if self.stage>=2:
-                self.trace('LOCAL_SERVER_START_BEGIN'); self.server=ThreadingHTTPServer(('127.0.0.1',0),LocalHandler); self.server.trace=self.trace; self.base='http://127.0.0.1:%d'%self.server.server_port
+                self.trace('LOCAL_SERVER_START_BEGIN'); self.server=ThreadingHTTPServer(('127.0.0.1',0),LocalHandler); self.server.trace=self.trace; self.server.post_ok=threading.Event(); self.base='http://127.0.0.1:%d'%self.server.server_port
                 self.thread=threading.Thread(target=self.server.serve_forever,daemon=True); self.thread.start(); self.trace('LOCAL_SERVER_READY')
-            b=self.open_browser(self.stage>=3)
+            events=self.test_kind in ('3B','4')
+            self.trace('EVENTS_ENABLED='+str(int(events)))
+            b=self.open_browser(events)
             b.navigate('about:blank' if self.stage==1 else self.base+'/stage%d'%self.stage)
             self.trace('STAGE_START_RETURN')
-            if self.stage==2: self.root.after(1200,b.docmode)
+            if self.stage in (3,4): self.root.after(300,lambda token=self.test_token: self.check_post(token))
+            elif self.stage==2: self.status.set('STAGE 2: HTML OK の表示を確認してください'); self.mode_button.configure(state='normal')
+            else: self.status.set('白い窓が表示されれば正常です')
         except Exception as e:
             self.trace('STAGE_ERROR type='+type(e).__name__+' '+str(e)[:180]); messagebox.showerror('試験エラー','初期化または起動に失敗しました。startup_diag.txt を確認してください。'); self.stop()
     def stop(self):
+        self.test_token+=1; self.mode_button.configure(state='disabled'); self.status.set('停止中')
         if self.browsers or self.server: self.trace('STOP_BEGIN')
         for b in reversed(self.browsers):
             try: b.close()
@@ -330,7 +366,7 @@ class App:
         if self.server:
             if self.thread and self.thread.is_alive(): self.server.shutdown()
             self.server.server_close(); self.server=None; self.thread=None
-        self.base=''; self.stage=0
+        self.base=''; self.stage=0; self.status.set('停止済み')
     def quit(self):
         self.stop()
         if self.win: self.win.close()
