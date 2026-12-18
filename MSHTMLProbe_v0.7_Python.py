@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.6 Python-only, Windows. Local diagnostics only.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.6_Python.py
+"""MSHTML Probe v0.7 Python-only, Windows. Local diagnostics only.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.7_Python.py
 No C# / .NET / pywin32 / comtypes. No corporate URL input, no policy changes.
 """
 import ctypes as C
@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-VERSION = '0.6 Python'
+VERSION = '0.7 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -83,6 +83,7 @@ class LocalHandler(BaseHTTPRequestHandler):
         page={'/stage2':HTML2,'/stage3':HTML3,'/stage4':HTML4,'/page3':HTML4C}.get(self.path)
         if page is None: self.html('Not found',404); return
         self.server.trace('LOCAL_GET '+self.path[1:]); self.html(page)
+        if self.path=='/page3': self.server.page3_ok.set()
     def do_POST(self):
         try:
             n=int(self.headers.get('Content-Length','-1'))
@@ -176,6 +177,7 @@ class Sink:
             except BaseException as e:
                 self.b.app.trace('EVENT_ERROR W%d dispid=%d type=%s'%(self.b.id,disp,type(e).__name__))
                 if disp in (250,251,273): self.cancel(args,6 if disp==250 else 1)
+            if disp in (251,273): self.b.app.trace('W%d NEW_WINDOW_EVENT_EXIT'%self.b.id)
             return S_OK
         self.callbacks=(qi,add,rel,tic,ti,names,invoke)
         self.vtable=(P*7)(*[C.cast(x,P).value for x in self.callbacks]); self.obj=(P*1)(C.cast(self.vtable,P).value); self.pointer=C.cast(self.obj,P).value
@@ -204,19 +206,26 @@ class Sink:
         elif d in (251,273) and len(a)>1:
             u=vstr(a[4]) if d==273 and len(a)==5 else ''
             app.trace(prefix+('NEW_WINDOW3' if d==273 else 'NEW_WINDOW2')+' '+app.route(u))
-            if app.stage!=4 or (u and not local_url(u,app.base)) or len(app.browsers)>=6:
+            if app.stage!=4 or (u and not local_url(u,app.base)):
                 self.cancel(a,1); app.trace(prefix+'POPUP_CANCELLED'); return
             v=deref(a[0]); cancel=deref(a[1])
             if v.vt!=VT_BYREF|VT_DISPATCH or not v.v.ptr or cancel.vt!=VT_BYREF|VT_BOOL or not cancel.v.ptr:
                 self.cancel(a,1); app.trace(prefix+'POPUP_UNEXPECTED_SIGNATURE'); return
             if C.cast(cancel.v.ptr,C.POINTER(I16))[0] or C.cast(v.v.ptr,C.POINTER(P))[0]:
                 self.cancel(a,1); app.trace(prefix+'POPUP_ALREADY_HANDLED'); return
-            child=app.open_browser(True, popup=True)
-            self.w.addref(child.disp); C.cast(v.v.ptr,C.POINTER(P))[0]=child.disp
+            # No Tk or new COM object creation inside this callback.
+            if not app.popup_pool:
+                self.cancel(a,1); app.trace(prefix+'POPUP_POOL_EMPTY'); return
+            child=app.popup_pool.pop(0)
+            app.trace(prefix+'POPUP_ASSIGN_BEGIN child=W%d'%child.id)
+            self.w.addref(child.disp)
+            C.cast(v.v.ptr,C.POINTER(P))[0]=child.disp
             app.trace(prefix+'POPUP_ATTACHED child=W%d'%child.id)
-            app.root.after_idle(child.show)
+            app.pending_show.append(child)
+            app.trace(prefix+'POPUP_CALLBACK_RETURN child=W%d'%child.id)
         elif d in (252,259) and len(a)==2:
             app.trace(prefix+('DOC_COMPLETE' if d==259 else 'NAV_COMPLETE')+' '+app.route(vstr(a[1])))
+            if d==259 and app.route(vstr(a[1]))=='/page3': app.page3_doc=True
             # No Tk calls or follow-up COM queries from DocumentComplete.
             # Manual DOCMODE inspection is isolated from navigation.
         elif d==271: app.trace(prefix+'NAV_ERROR')
@@ -283,7 +292,7 @@ class Browser:
 
 class App:
     def __init__(self,root,log):
-        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False
+        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False; self.popup_pool=[]; self.pending_show=[]; self.page3_doc=False; self.page3_reported=False
         root.title('MSHTML Probe v'+VERSION+' - ローカル診断'); root.geometry('810x500'); root.protocol('WM_DELETE_WINDOW',self.quit)
         panel=ttk.Frame(root,padding=10); panel.pack(fill='x'); self.choice=tk.StringVar(value='1: ブラウザ生成のみ')
         ttk.Label(panel,text='ローカル試験（社内URLは使いません）').pack(anchor='w')
@@ -296,7 +305,7 @@ class App:
         self.mode_button=ttk.Button(controls,text='文書モードを別途調査',command=self.manual_docmode,state='disabled'); self.mode_button.pack(side='right')
         self.text=tk.Text(root,wrap='none',font=('Consolas',10)); self.text.pack(fill='both',expand=True,padx=10,pady=5)
         ttk.Label(root,text='ログ: startup_diag.txt（EXEと同じフォルダ）').pack(anchor='w',padx=10,pady=5)
-        self.trace('APP_READY arch=%d'%(C.sizeof(P)*8)); root.after(150,self.refresh)
+        self.trace('APP_READY arch=%d'%(C.sizeof(P)*8)); root.after(150,self.refresh); root.after(100,self.show_pending)
     def trace(self,s):
         with self.lock:
             self.log.write('[%.2fs] %s\n'%(time.monotonic()-self.start_time,s)); self.log.flush()
@@ -306,6 +315,18 @@ class App:
             if len(raw)!=self.shown: self.text.delete('1.0','end'); self.text.insert('end',raw); self.text.see('end'); self.shown=len(raw)
         except OSError: pass
         self.root.after(200,self.refresh)
+    def show_pending(self):
+        # Tk operations run from the normal GUI loop, outside COM callbacks.
+        pending,self.pending_show=self.pending_show,[]
+        for b in pending:
+            if not b.closed and b in self.browsers:
+                self.trace('POPUP_SHOW_BEGIN W%d'%b.id)
+                try:
+                    b.show()
+                    self.trace('POPUP_SHOW_RETURN W%d'%b.id)
+                except Exception as e:
+                    self.trace('POPUP_SHOW_ERROR W%d type=%s'%(b.id,type(e).__name__))
+        self.root.after(100,self.show_pending)
     def check_post(self,token):
         if token!=self.test_token or not self.server or self.stage not in (3,4): return
         if self.server.post_ok.is_set() and not self.post_reported:
@@ -313,6 +334,10 @@ class App:
             self.trace('POST_SERVER_CONFIRMED '+self.test_kind)
             self.status.set('POST受信・内容一致。画面表示を確認してください')
             if self.stage==3: self.mode_button.configure(state='normal')
+        if self.stage==4 and self.server.page3_ok.is_set() and self.page3_doc and not self.page3_reported:
+            self.page3_reported=True
+            self.trace('STAGE4_PAGE3_CONFIRMED')
+            self.status.set('ステージ4：2回目の別窓読み込み完了。画面を確認してください')
         self.root.after(300,lambda: self.check_post(token))
     def manual_docmode(self):
         if not self.browsers: return
@@ -335,7 +360,7 @@ class App:
             self.trace('BROWSER_CREATE_FAILED'); raise
         return b
     def run(self):
-        self.stop(); self.test_kind=self.choice.get().split(':',1)[0]; self.stage=int(self.test_kind[0]); self.post_reported=False; self.status.set('試験中 '+self.test_kind); self.trace('LOCAL_TEST_START stage='+self.test_kind)
+        self.stop(); self.test_kind=self.choice.get().split(':',1)[0]; self.stage=int(self.test_kind[0]); self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.status.set('試験中 '+self.test_kind); self.trace('LOCAL_TEST_START stage='+self.test_kind)
         try:
             if self.win is None:
                 self.trace('ATL_LOAD_BEGIN'); w=Win()
@@ -344,11 +369,18 @@ class App:
                     w.close(); raise
                 self.win=w; self.trace('ATL_INIT_OK')
             if self.stage>=2:
-                self.trace('LOCAL_SERVER_START_BEGIN'); self.server=ThreadingHTTPServer(('127.0.0.1',0),LocalHandler); self.server.trace=self.trace; self.server.post_ok=threading.Event(); self.base='http://127.0.0.1:%d'%self.server.server_port
+                self.trace('LOCAL_SERVER_START_BEGIN'); self.server=ThreadingHTTPServer(('127.0.0.1',0),LocalHandler); self.server.trace=self.trace; self.server.post_ok=threading.Event(); self.server.page3_ok=threading.Event(); self.base='http://127.0.0.1:%d'%self.server.server_port
                 self.thread=threading.Thread(target=self.server.serve_forever,daemon=True); self.thread.start(); self.trace('LOCAL_SERVER_READY')
             events=self.test_kind in ('3B','4')
             self.trace('EVENTS_ENABLED='+str(int(events)))
             b=self.open_browser(events)
+            if self.stage==4:
+                for _ in range(2):
+                    self.trace('POPUP_PREPARE_BEGIN')
+                    child=self.open_browser(True,popup=True)
+                    self.popup_pool.append(child)
+                    self.trace('POPUP_PREPARE_OK W%d'%child.id)
+                self.trace('POPUP_POOL_READY count=2')
             b.navigate('about:blank' if self.stage==1 else self.base+'/stage%d'%self.stage)
             self.trace('STAGE_START_RETURN')
             if self.stage in (3,4): self.root.after(300,lambda token=self.test_token: self.check_post(token))
@@ -357,7 +389,7 @@ class App:
         except Exception as e:
             self.trace('STAGE_ERROR type='+type(e).__name__+' '+str(e)[:180]); messagebox.showerror('試験エラー','初期化または起動に失敗しました。startup_diag.txt を確認してください。'); self.stop()
     def stop(self):
-        self.test_token+=1; self.mode_button.configure(state='disabled'); self.status.set('停止中')
+        self.test_token+=1; self.popup_pool=[]; self.pending_show=[]; self.mode_button.configure(state='disabled'); self.status.set('停止中')
         if self.browsers or self.server: self.trace('STOP_BEGIN')
         for b in reversed(self.browsers):
             try: b.close()
