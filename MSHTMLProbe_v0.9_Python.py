@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.8 Python-only, Windows. Local diagnostics only.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.8_Python.py
-No C# / .NET / pywin32 / comtypes. No corporate URL input, no policy changes.
+"""MSHTML Probe v0.9 Python-only, Windows. Local diagnostics and one authorized drawing observation.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.9_Python.py
+No C# / .NET / pywin32 / comtypes. No policy changes, no automatic PDF save.
 """
 import ctypes as C
 import sys, os, time, uuid, threading, faulthandler
@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-VERSION = '0.8 Python'
+VERSION = '0.9 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -67,6 +67,16 @@ def local_url(url, base):
         a,b=urlsplit(url),urlsplit(base)
         return a.scheme=='http' and a.hostname=='127.0.0.1' and a.port==b.port and not a.username and not a.password
     except ValueError: return False
+
+def web_origin(url):
+    try:
+        if not url or any(ord(c)<32 or ord(c)==127 for c in url) or '\\' in url: return None
+        a=urlsplit(url)
+        if a.scheme.lower() not in ('http','https') or not a.hostname or a.username is not None or a.password is not None: return None
+        port=a.port
+        if port==0: return None
+        return (a.scheme.lower(), a.hostname.lower(), port if port is not None else (443 if a.scheme.lower()=='https' else 80))
+    except (ValueError, UnicodeError): return None
 
 # A controlled, synthetic workload. It contains no drawing-system data.
 HTML2='<!doctype html><html><head><title>Stage2</title></head><body><h2>STAGE 2: HTML OK</h2></body></html>'
@@ -208,7 +218,7 @@ class Sink:
             app.trace(prefix+'BEFORE '+('POST_DATA_PRESENT' if has else 'NO_POST_DATA')+' '+route+' target='+target_kind)
             if app.stage==4 and route=='/post4' and has:
                 app.post_windows.add(self.b.id)
-            if not local_url(u,app.base): self.cancel(a,6); app.trace(prefix+'NAV_CANCELLED')
+            if not app.allowed(u): self.cancel(a,6); app.trace(prefix+'NAV_CANCELLED reason=outside_approved_origin')
         elif d in (251,273) and len(a)>1:
             u=vstr(a[4]) if d==273 and len(a)==5 else ''
             route=app.route(u)
@@ -217,7 +227,7 @@ class Sink:
             context=app.route(vstr(a[3])) if d==273 and len(a)==5 else 'unknown'
             app.popup_requests+=1
             app.trace(prefix+('NEW_WINDOW3' if d==273 else 'NEW_WINDOW2')+' '+route+' request=%d remaining=%d flags=%s context=%s'%(app.popup_requests,len(app.popup_pool),flag_text,context))
-            if app.stage!=4 or (u and not local_url(u,app.base)):
+            if app.stage not in (4,5) or (u and not app.allowed(u)):
                 self.cancel(a,1); app.trace(prefix+'POPUP_CANCELLED'); return
             v=deref(a[0]); cancel=deref(a[1])
             if v.vt!=VT_BYREF|VT_DISPATCH or not v.v.ptr or cancel.vt!=VT_BYREF|VT_BOOL or not cancel.v.ptr:
@@ -266,7 +276,7 @@ class Browser:
     def resize(self,event=None):
         if not self.closed and self.hwnd: self.app.win.user.MoveWindow(self.hwnd,0,0,max(1,self.frame.winfo_width()),max(1,self.frame.winfo_height()),1)
     def navigate(self,url):
-        if not local_url(url,self.app.base): raise RuntimeError('local navigation only')
+        if not self.app.allowed(url): raise RuntimeError('navigation not approved')
         self.app.trace('NAVIGATE_BEGIN W%d'%self.id); self.app.win.navigate(self.disp,url); self.app.trace('NAVIGATE_RETURN W%d'%self.id)
     def docmode(self):
         if self.closed or not self.disp: return
@@ -314,17 +324,25 @@ def stage4_summary(assignments, post_windows, page3_windows):
 
 class App:
     def __init__(self,root,log):
-        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False; self.popup_pool=[]; self.pending_show=[]; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False
-        root.title('MSHTML Probe v'+VERSION+' - ローカル診断'); root.geometry('810x500'); root.protocol('WM_DELETE_WINDOW',self.quit)
+        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False; self.popup_pool=[]; self.pending_show=[]; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.origins=set(); self.url_ids={}
+        root.title('MSHTML Probe v'+VERSION+' - 閲覧観測'); root.geometry('880x590'); root.protocol('WM_DELETE_WINDOW',self.quit)
         panel=ttk.Frame(root,padding=10); panel.pack(fill='x'); self.choice=tk.StringVar(value='1: ブラウザ生成のみ')
-        ttk.Label(panel,text='ローカル試験（社内URLは使いません）').pack(anchor='w')
-        ttk.Combobox(panel,state='readonly',textvariable=self.choice,values=['1: ブラウザ生成のみ','2: ローカルHTML','3A: 同一窓POST（COMイベントなし）','3B: 同一窓POST（COMイベントあり）','4: COM + 別窓POST'],width=35).pack(side='left',padx=3,pady=8)
+        ttk.Label(panel,text='ローカル試験 / 許可済み図面1件の閲覧観測').pack(anchor='w')
+        ttk.Combobox(panel,state='readonly',textvariable=self.choice,values=['1: ブラウザ生成のみ','2: ローカルHTML','3A: 同一窓POST（COMイベントなし）','3B: 同一窓POST（COMイベントあり）','4: COM + 別窓POST','5: 図面1件の閲覧観測'],width=35).pack(side='left',padx=3,pady=8)
         ttk.Button(panel,text='試験開始',command=self.run).pack(side='left',padx=3); ttk.Button(panel,text='停止',command=self.stop).pack(side='left',padx=3)
         ttk.Button(panel,text='ログコピー',command=self.copy).pack(side='left',padx=3)
+        inputs=ttk.Frame(root,padding=(10,0)); inputs.pack(fill='x'); inputs.columnconfigure(1,weight=1)
+        self.url=tk.StringVar(); self.extra=tk.StringVar()
+        ttk.Label(inputs,text='元の図面URL').grid(row=0,column=0,sticky='w',padx=3,pady=3)
+        ttk.Entry(inputs,textvariable=self.url).grid(row=0,column=1,sticky='ew',padx=3,pady=3)
+        ttk.Label(inputs,text='追加許可オリジン（任意）').grid(row=1,column=0,sticky='w',padx=3,pady=3)
+        ttk.Entry(inputs,textvariable=self.extra).grid(row=1,column=1,sticky='ew',padx=3,pady=3)
+        ttk.Label(inputs,text='例: https://approved.example  複数は空白区切り。URLはログに保存しません。').grid(row=2,column=1,sticky='w')
         controls=ttk.Frame(root,padding=(10,0)); controls.pack(fill='x')
         self.status=tk.StringVar(value='試験を選択してください')
         ttk.Label(controls,textvariable=self.status).pack(side='left')
         self.mode_button=ttk.Button(controls,text='文書モードを別途調査',command=self.manual_docmode,state='disabled'); self.mode_button.pack(side='right')
+        self.pdf_button=ttk.Button(controls,text='PDF表示を目視確認',command=self.mark_pdf,state='disabled'); self.pdf_button.pack(side='right',padx=4)
         self.text=tk.Text(root,wrap='none',font=('Consolas',10)); self.text.pack(fill='both',expand=True,padx=10,pady=5)
         ttk.Label(root,text='ログ: startup_diag.txt（EXEと同じフォルダ）').pack(anchor='w',padx=10,pady=5)
         self.trace('APP_READY arch=%d'%(C.sizeof(P)*8)); root.after(150,self.refresh); root.after(100,self.show_pending)
@@ -371,8 +389,25 @@ class App:
         self.browsers[0].docmode()
     def copy(self):
         self.root.clipboard_clear(); self.root.clipboard_append(self.text.get('1.0','end-1c'))
+    def allowed(self,u):
+        if self.stage!=5: return local_url(u,self.base)
+        if not u: return False
+        if u.lower()=='about:blank': return True
+        # Normal script navigation from a page is left to MSHTML's own security policy.
+        if u.lower().startswith('javascript:'): return True
+        return web_origin(u) in self.origins
+    def mark_pdf(self):
+        if self.stage!=5: return
+        if messagebox.askyesno('目視確認','目的の図面PDFが表示されていますか？（スタンプは別途確認）'):
+            self.trace('DRAWING_PDF_VISUALLY_CONFIRMED')
+            self.status.set('PDF目視確認済み。必要なら正規の保存操作でスタンプを確認してください')
     def route(self,u):
         if not u or u.lower()=='about:blank': return 'BLANK'
+        if self.stage==5:
+            if u.lower().startswith('javascript:'): return 'SCRIPT'
+            if not self.allowed(u): return 'OUTSIDE_APPROVED_ORIGIN'
+            if u not in self.url_ids: self.url_ids[u]='U%d'%(len(self.url_ids)+1)
+            return self.url_ids[u]
         if local_url(u,self.base):
             p=urlsplit(u).path
             return p if p in ('/stage2','/stage3','/stage4','/post3','/post4','/page3') else 'LOCAL_OTHER'
@@ -385,7 +420,20 @@ class App:
             self.trace('BROWSER_CREATE_FAILED'); raise
         return b
     def run(self):
-        self.stop(); self.test_kind=self.choice.get().split(':',1)[0]; self.stage=int(self.test_kind[0]); self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.status.set('試験中 '+self.test_kind); self.trace('LOCAL_TEST_START stage='+self.test_kind)
+        self.stop(); self.test_kind=self.choice.get().split(':',1)[0]
+        start_url=''; approved=set()
+        if self.test_kind=='5':
+            start_url=self.url.get().strip(); origin=web_origin(start_url)
+            if not origin:
+                messagebox.showerror('URL確認','許可済みのHTTP/HTTPS図面URLを入力してください。'); return
+            approved.add(origin)
+            for item in self.extra.get().split():
+                extra_origin=web_origin(item)
+                if not extra_origin or urlsplit(item).path not in ('','/') or urlsplit(item).query or urlsplit(item).fragment:
+                    messagebox.showerror('追加許可先','追加許可先はHTTP/HTTPSのオリジンのみ指定してください。'); return
+                approved.add(extra_origin)
+            if not messagebox.askyesno('図面1件の確認','社内で許可された図面と閲覧方法ですか？通常の認証・スタンプ処理を変更せずに1件だけ開きます。'): return
+        self.origins=approved; self.url_ids={}; self.stage=int(self.test_kind[0]); self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.status.set('試験中 '+self.test_kind); self.trace(('DRAWING_TEST_START' if self.stage==5 else 'LOCAL_TEST_START')+' stage='+self.test_kind)
         try:
             if self.win is None:
                 self.trace('ATL_LOAD_BEGIN'); w=Win()
@@ -393,28 +441,30 @@ class App:
                 except BaseException:
                     w.close(); raise
                 self.win=w; self.trace('ATL_INIT_OK')
-            if self.stage>=2:
+            if 2<=self.stage<=4:
                 self.trace('LOCAL_SERVER_START_BEGIN'); self.server=ThreadingHTTPServer(('127.0.0.1',0),LocalHandler); self.server.trace=self.trace; self.server.post_ok=threading.Event(); self.server.page3_ok=threading.Event(); self.base='http://127.0.0.1:%d'%self.server.server_port
                 self.thread=threading.Thread(target=self.server.serve_forever,daemon=True); self.thread.start(); self.trace('LOCAL_SERVER_READY')
-            events=self.test_kind in ('3B','4')
+            events=self.test_kind in ('3B','4','5')
             self.trace('EVENTS_ENABLED='+str(int(events)))
             b=self.open_browser(events)
-            if self.stage==4:
+            if self.stage in (4,5):
                 for _ in range(POPUP_CAPACITY):
                     self.trace('POPUP_PREPARE_BEGIN')
                     child=self.open_browser(True,popup=True)
                     self.popup_pool.append(child)
                     self.trace('POPUP_PREPARE_OK W%d'%child.id)
                 self.trace('POPUP_POOL_READY count=%d'%len(self.popup_pool))
-            b.navigate('about:blank' if self.stage==1 else self.base+'/stage%d'%self.stage)
+            b.navigate(start_url if self.stage==5 else ('about:blank' if self.stage==1 else self.base+'/stage%d'%self.stage))
             self.trace('STAGE_START_RETURN')
             if self.stage in (3,4): self.root.after(300,lambda token=self.test_token: self.check_post(token))
+            elif self.stage==5:
+                self.pdf_button.configure(state='normal'); self.status.set('通常の閲覧操作を行い、PDFが表示されるか確認してください')
             elif self.stage==2: self.status.set('STAGE 2: HTML OK の表示を確認してください'); self.mode_button.configure(state='normal')
             else: self.status.set('白い窓が表示されれば正常です')
         except Exception as e:
-            self.trace('STAGE_ERROR type='+type(e).__name__+' '+str(e)[:180]); messagebox.showerror('試験エラー','初期化または起動に失敗しました。startup_diag.txt を確認してください。'); self.stop()
+            self.trace('STAGE_ERROR type='+type(e).__name__+((' '+str(e)[:180]) if self.stage!=5 else '')); messagebox.showerror('試験エラー','初期化または起動に失敗しました。startup_diag.txt を確認してください。'); self.stop()
     def stop(self):
-        self.test_token+=1; self.popup_pool=[]; self.pending_show=[]; self.mode_button.configure(state='disabled'); self.status.set('停止中')
+        self.test_token+=1; self.popup_pool=[]; self.pending_show=[]; self.mode_button.configure(state='disabled'); self.pdf_button.configure(state='disabled'); self.status.set('停止中')
         if self.browsers or self.server: self.trace('STOP_BEGIN')
         for b in reversed(self.browsers):
             try: b.close()
@@ -423,7 +473,7 @@ class App:
         if self.server:
             if self.thread and self.thread.is_alive(): self.server.shutdown()
             self.server.server_close(); self.server=None; self.thread=None
-        self.base=''; self.stage=0; self.status.set('停止済み')
+        self.base=''; self.stage=0; self.origins=set(); self.url_ids={}; self.status.set('停止済み')
     def quit(self):
         self.stop()
         if self.win: self.win.close()
