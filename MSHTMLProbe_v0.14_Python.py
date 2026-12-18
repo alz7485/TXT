@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.13 Python-only, Windows. Local diagnostics and one authorized drawing observation.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.13_Python.py
+"""MSHTML Probe v0.14 Python-only, Windows. Local diagnostics and one authorized drawing observation.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.14_Python.py
 No C# / .NET / pywin32 / comtypes. No policy changes. Opt-in single GET handoff, no automatic retry.
 """
 import ctypes as C
-import sys, os, time, uuid, threading, faulthandler
+import sys, os, time, uuid, threading, faulthandler, re
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, unquote
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.13 Python'
+VERSION = '0.14 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -139,21 +139,61 @@ def get_candidate(u,post_vt,post_i4,target,disp_matches):
             (post_vt in (0,1) or (post_vt==VT_ERROR and post_i4==DISP_E_PARAMNOTFOUND))
             and target in ('','_self','_top','_blank') and disp_matches)
 
+# Only known passive viewer settings can be omitted when handing off an HTTP GET.
+# Unknown fragments (including FDF imports or application routes) stay blocked.
+_VIEWER_SWITCHES = frozenset(('toolbar','navpanes','scrollbar','statusbar','messages'))
+_VIEWER_KEYS = _VIEWER_SWITCHES | {'page','zoom','view','viewrect','pagemode'}
+_NUM = r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)'
+
+def fragment_info(u):
+    if not web_origin(u): return 'invalid_url', ()
+    fragment=urlsplit(u).fragment
+    if not fragment: return 'none', ()
+    if len(fragment)>1024: return 'too_long', ()
+    keys=[]; valid=True; unknown=False
+    for item in fragment.split('&'):
+        key,sep,value=item.partition('='); key=key.lower()
+        if key not in _VIEWER_KEYS:
+            unknown=True; keys.append('unknown'); continue
+        keys.append(key)
+        if not sep or not value: valid=False; continue
+        value=unquote(value)
+        if key in _VIEWER_SWITCHES: ok=value in ('0','1')
+        elif key=='page': ok=bool(re.fullmatch(r'[1-9][0-9]{0,8}',value))
+        elif key=='zoom': ok=bool(re.fullmatch(_NUM+r'(?:,'+_NUM+r'){0,2}',value))
+        elif key=='viewrect': ok=bool(re.fullmatch(_NUM+r'(?:,'+_NUM+r'){3}',value))
+        elif key=='view': ok=bool(re.fullmatch(r'(?:Fit|FitB|FitH|FitV|FitBH|FitBV)(?:,'+_NUM+r')?',value,re.I) or re.fullmatch(r'FitR(?:,'+_NUM+r'){4}',value,re.I))
+        elif key=='pagemode': ok=value.lower() in ('none','bookmarks','thumbs')
+        else: ok=False
+        valid=valid and ok
+    return ('unknown' if unknown else ('viewer' if valid else 'invalid_viewer')), tuple(dict.fromkeys(keys))
+
+def drawing_target_class(target):
+    if not target: return 'empty'
+    if len(target)>256: return 'too_long'
+    if any(not c.isprintable() for c in target): return 'nonprintable'
+    low=target.lower()
+    if low in ('_self','_top','_blank','_parent'): return 'standard'
+    if low in ('_search','_media','_content'): return 'legacy_special'
+    # The already-verified top-level dispatch determines the actual browser.
+    # A printable named target (including a leading underscore) is UI metadata only.
+    return 'underscore_name' if target.startswith('_') else 'named'
+
 def drawing_get_checks(u, post_vt, post_i4, target, disp_matches, expected, approved):
-    # A NewWindow3 URL is a hint, not the actual method/URL of BeforeNavigate2.
-    # Accept only an observed, cancelled top-level GET, in the approved drawing flow.
-    # A named target can be present even in the assigned top-level browser.
-    target_ok=(target in ('','_self','_top','_blank') or
-               (0<len(target)<=256 and not target.startswith('_') and
-                not any(ord(c)<32 or ord(c)==127 for c in target)))
     origin=web_origin(u); source_origin=web_origin(expected)
     return {
         'top': bool(disp_matches),
         'empty_post': post_vt in (0,1) or (post_vt==VT_ERROR and post_i4==DISP_E_PARAMNOTFOUND),
-        'target_ok': target_ok,
+        'target_ok': drawing_target_class(target) in ('empty','standard','named','underscore_name'),
         'approved': origin is not None and origin in approved and source_origin in approved,
-        'no_fragment': origin is not None and not urlsplit(u).fragment,
+        'fragment_ok': fragment_info(u)[0] in ('none','viewer'),
     }
+
+def drawing_request_url(u):
+    kind,_=fragment_info(u)
+    if kind not in ('none','viewer'): raise DirectError('UNSUPPORTED_FRAGMENT')
+    # Preserve the entire original path/query; only remove client-side fragment.
+    return u.split('#',1)[0]
 
 def local_endpoint_display(u):
     return (origin_display(u) or '')+(urlsplit(u).path or '/') if web_origin(u) else '（未検出）'
@@ -174,7 +214,7 @@ def direct_get(url,allowed_origins,trace):
         if not val: raise DirectError(name+' error='+str(C.get_last_error()))
         return val
     try:
-        h=checked(op('MSHTMLProbe/0.13',0,None,None,0),'InternetOpen'); handles.append(h)
+        h=checked(op('MSHTMLProbe/0.14',0,None,None,0),'InternetOpen'); handles.append(h)
         for k,ms in ((2,15000),(5,15000),(6,60000)):
             v=U32(ms); checked(opt(h,k,C.byref(v),4),'InternetSetOption')
         scheme,host,port=web_origin(url); p=urlsplit(url); obj=(p.path or '/')+('?' + p.query if p.query else '')
@@ -346,6 +386,9 @@ class Sink:
                             app.route(app.direct_expected),route,target_kind,u==app.direct_expected,
                             web_origin(u)==web_origin(app.direct_expected))+
                             ' '.join('%s=%d'%(key,value) for key,value in checks.items()))
+                        fk,keys=fragment_info(u)
+                        app.trace(prefix+'DIRECT_DETAIL target_class=%s target_len=%d fragment_class=%s fragment_keys=%s'%(
+                            drawing_target_class(target),len(target),fk,','.join(keys) or 'none'))
                         if not all(checks.values()):
                             app.direct_failed=True; app.trace(prefix+'DIRECT_CANDIDATE_REJECTED top=%d post_vt=%d'%(same,post.vt)); return
                     elif not get_candidate(u,post.vt,post.v.i4,target,same) or (app.direct_expected and u!=app.direct_expected):
@@ -497,7 +540,7 @@ class App:
         self.source_display=tk.StringVar(value='（未検出）')
         ttk.Label(inputs,text='別窓要求時の接続先（端末内のみ）').grid(row=6,column=0,sticky='w',padx=3,pady=3)
         ttk.Entry(inputs,textvariable=self.source_display,state='readonly').grid(row=6,column=1,sticky='ew',padx=3,pady=3)
-        ttk.Label(inputs,text='実遷移と別窓要求は異なる場合があります。正規PDF配信先を確認。クエリ非表示・再送なし。').grid(row=7,column=1,sticky='w')
+        ttk.Label(inputs,text='実遷移と別窓要求は異なる場合があります。正規PDF配信先を確認。クエリ非表示・既知のPDF表示指定のみ分離・再送なし。').grid(row=7,column=1,sticky='w')
         self.get_button=ttk.Button(inputs,text='保留GETを1回実行',command=self.execute_direct,state='disabled'); self.get_button.grid(row=8,column=1,sticky='w',padx=3,pady=4)
         controls=ttk.Frame(root,padding=(10,0)); controls.pack(fill='x')
         self.status=tk.StringVar(value='試験を選択してください')
@@ -519,9 +562,15 @@ class App:
     def execute_direct(self):
         if not self.held or self.direct_busy or self.direct_done or self.direct_failed: return
         held=self.held; token=self.test_token; u,_=held; local=self.stage==6; path=None
+        request_url=u
         if not local:
+            try: request_url=drawing_request_url(u)
+            except DirectError:
+                self.direct_failed=True; self.trace('DIRECT_STOP UNSUPPORTED_FRAGMENT'); return
+            fk,keys=fragment_info(u)
+            fragment_notice='\nPDF表示指定（'+','.join(keys)+'）はHTTP送信対象外です。' if fk=='viewer' else ''
             difference='\n別窓要求時と実遷移のURLが異なります。通常閲覧の正規PDF配信先と確認できない場合は中止してください。' if u!=self.direct_expected else ''
-            if not messagebox.askyesno('GET確認','実遷移先（クエリ非表示）：\n'+local_endpoint_display(u)+difference+'\n正規PDF配信先であり、この取得方法が社内で許可されていますか？\nブラウザ遷移は中止済みです。GETを1回だけ試し、失敗時は再送しません。',default='no'): return
+            if not messagebox.askyesno('GET確認','実遷移先（クエリ非表示）：\n'+local_endpoint_display(u)+difference+fragment_notice+'\n正規PDF配信先であり、この取得方法が社内で許可されていますか？\nブラウザ遷移は中止済みです。GETを1回だけ試し、失敗時は再送しません。',default='no'): return
             name=filedialog.asksaveasfilename(title='PDF保存先（上書きしません）',defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
             if not name: return
             path=Path(name)
@@ -536,7 +585,7 @@ class App:
         def worker():
             result='失敗：ログを確認してください'
             try:
-                data=direct_get(u,origins,self.trace)
+                data=direct_get(request_url,origins,self.trace)
                 if local:
                     with self.server.count_lock: ok=self.server.get_count==1 and self.server.cookie_ok and data==LOCAL_PDF
                     self.trace('LOCAL_HANDOFF_RESULT='+('PASS' if ok else 'FAIL'))
@@ -557,7 +606,7 @@ class App:
         self.source_display.set(local_endpoint_display(self.direct_expected))
         if self.held:
             u,_=self.held
-            self.held_display.set(local_endpoint_display(u))
+            self.held_display.set(local_endpoint_display(u)+(' [PDF表示指定あり]' if fragment_info(u)[0]=='viewer' else ''))
             if not self.direct_done and not self.direct_failed:
                 self.get_button.configure(state='normal'); self.status.set('GET保留中。正規配信先を確認してください')
         else: self.held_display.set('（未検出）')
