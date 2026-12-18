@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.14 Python-only, Windows. Local diagnostics and one authorized drawing observation.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.14_Python.py
+"""MSHTML Probe v0.15 Python-only, Windows. Local diagnostics and one authorized drawing observation.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.15_Python.py
 No C# / .NET / pywin32 / comtypes. No policy changes. Opt-in single GET handoff, no automatic retry.
 """
 import ctypes as C
@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit, unquote
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.14 Python'
+VERSION = '0.15 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -145,6 +145,36 @@ _VIEWER_SWITCHES = frozenset(('toolbar','navpanes','scrollbar','statusbar','mess
 _VIEWER_KEYS = _VIEWER_SWITCHES | {'page','zoom','view','viewrect','pagemode'}
 _NUM = r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)'
 
+def page_value_class(value, has_equals=True):
+    # Values are classified locally; never write the raw value to the log.
+    if not has_equals: return 'missing_equals'
+    value=unquote(value)
+    if any(not c.isprintable() for c in value): return 'nonprintable'
+    normalized=value.strip(' ')
+    if not normalized: return 'empty'
+    if re.fullmatch(r'[0-9]{1,18}',normalized):
+        if normalized!=value: return 'numeric_spaces'
+        if int(normalized)==0: return 'zero'
+        if normalized.startswith('0'): return 'leading_zero'
+        return 'positive_integer'
+    if re.fullmatch(r'[+-][0-9]{1,18}',normalized): return 'signed_integer'
+    if re.fullmatch(r'[0-9]+',normalized): return 'too_many_digits'
+    if re.fullmatch(r'[0-9]+[.,][0-9]+',normalized): return 'decimal_or_pair'
+    return 'other'
+
+_PAGE_PASSIVE = frozenset(('empty','positive_integer','zero','leading_zero','numeric_spaces','signed_integer'))
+
+def page_fragment_class(u):
+    if not web_origin(u): return 'invalid_url'
+    items=urlsplit(u).fragment.split('&')
+    found=[]
+    for item in items:
+        key,sep,value=item.partition('=')
+        if key.lower()=='page': found.append(page_value_class(value,bool(sep)))
+    if not found: return 'none'
+    if len(found)>1: return 'multiple_page'
+    return found[0]
+
 def fragment_info(u):
     if not web_origin(u): return 'invalid_url', ()
     fragment=urlsplit(u).fragment
@@ -156,10 +186,17 @@ def fragment_info(u):
         if key not in _VIEWER_KEYS:
             unknown=True; keys.append('unknown'); continue
         keys.append(key)
+        if key=='page':
+            pc=page_value_class(value,bool(sep))
+            # Only relax a sole page parameter; mixed settings retain the old strict check.
+            if len(fragment.split('&'))==1:
+                valid=valid and pc in _PAGE_PASSIVE
+            else:
+                valid=valid and bool(sep) and bool(re.fullmatch(r'[1-9][0-9]{0,8}',unquote(value)))
+            continue
         if not sep or not value: valid=False; continue
         value=unquote(value)
         if key in _VIEWER_SWITCHES: ok=value in ('0','1')
-        elif key=='page': ok=bool(re.fullmatch(r'[1-9][0-9]{0,8}',value))
         elif key=='zoom': ok=bool(re.fullmatch(_NUM+r'(?:,'+_NUM+r'){0,2}',value))
         elif key=='viewrect': ok=bool(re.fullmatch(_NUM+r'(?:,'+_NUM+r'){3}',value))
         elif key=='view': ok=bool(re.fullmatch(r'(?:Fit|FitB|FitH|FitV|FitBH|FitBV)(?:,'+_NUM+r')?',value,re.I) or re.fullmatch(r'FitR(?:,'+_NUM+r'){4}',value,re.I))
@@ -214,7 +251,7 @@ def direct_get(url,allowed_origins,trace):
         if not val: raise DirectError(name+' error='+str(C.get_last_error()))
         return val
     try:
-        h=checked(op('MSHTMLProbe/0.14',0,None,None,0),'InternetOpen'); handles.append(h)
+        h=checked(op('MSHTMLProbe/0.15',0,None,None,0),'InternetOpen'); handles.append(h)
         for k,ms in ((2,15000),(5,15000),(6,60000)):
             v=U32(ms); checked(opt(h,k,C.byref(v),4),'InternetSetOption')
         scheme,host,port=web_origin(url); p=urlsplit(url); obj=(p.path or '/')+('?' + p.query if p.query else '')
@@ -388,7 +425,7 @@ class Sink:
                             ' '.join('%s=%d'%(key,value) for key,value in checks.items()))
                         fk,keys=fragment_info(u)
                         app.trace(prefix+'DIRECT_DETAIL target_class=%s target_len=%d fragment_class=%s fragment_keys=%s'%(
-                            drawing_target_class(target),len(target),fk,','.join(keys) or 'none'))
+                            drawing_target_class(target),len(target),fk,','.join(keys) or 'none')+' page_value_class='+page_fragment_class(u))
                         if not all(checks.values()):
                             app.direct_failed=True; app.trace(prefix+'DIRECT_CANDIDATE_REJECTED top=%d post_vt=%d'%(same,post.vt)); return
                     elif not get_candidate(u,post.vt,post.v.i4,target,same) or (app.direct_expected and u!=app.direct_expected):
@@ -569,6 +606,8 @@ class App:
                 self.direct_failed=True; self.trace('DIRECT_STOP UNSUPPORTED_FRAGMENT'); return
             fk,keys=fragment_info(u)
             fragment_notice='\nPDF表示指定（'+','.join(keys)+'）はHTTP送信対象外です。' if fk=='viewer' else ''
+            if fk=='viewer' and page_fragment_class(u) in ('empty','zero','leading_zero','numeric_spaces','signed_integer'):
+                fragment_notice+='\npage指定が通常の正整数形式ではありません。PDF表示指定だけであることを確認し、不明なら中止してください。'
             difference='\n別窓要求時と実遷移のURLが異なります。通常閲覧の正規PDF配信先と確認できない場合は中止してください。' if u!=self.direct_expected else ''
             if not messagebox.askyesno('GET確認','実遷移先（クエリ非表示）：\n'+local_endpoint_display(u)+difference+fragment_notice+'\n正規PDF配信先であり、この取得方法が社内で許可されていますか？\nブラウザ遷移は中止済みです。GETを1回だけ試し、失敗時は再送しません。',default='no'): return
             name=filedialog.asksaveasfilename(title='PDF保存先（上書きしません）',defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
