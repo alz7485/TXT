@@ -1,0 +1,355 @@
+# -*- coding: utf-8 -*-
+"""MSHTML Probe v0.5 Python-only, Windows. Local diagnostics only.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.5_Python.py
+No C# / .NET / pywin32 / comtypes. No corporate URL input, no policy changes.
+"""
+import ctypes as C
+import sys, os, time, uuid, threading, faulthandler
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+VERSION = '0.5 Python'
+BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
+LOG = BASE / 'startup_diag.txt'
+P = C.c_void_p
+U32 = C.c_uint32
+I32 = C.c_int32
+U16 = C.c_uint16
+I16 = C.c_int16
+HRESULT = I32
+VT_EMPTY, VT_I4, VT_BSTR, VT_DISPATCH, VT_ERROR, VT_BOOL, VT_VARIANT = 0,3,8,9,10,11,12
+VT_ARRAY, VT_BYREF = 0x2000, 0x4000
+S_OK, E_NOINTERFACE, E_NOTIMPL = 0, -2147467262, -2147467263
+DISP_E_PARAMNOTFOUND = -2147352572
+class GUID(C.Structure):
+    _fields_ = [('raw', C.c_ubyte*16)]
+    @classmethod
+    def make(cls, s): return cls.from_buffer_copy(uuid.UUID(s).bytes_le)
+IID_NULL = GUID()
+IID_UNKNOWN = GUID.make('00000000-0000-0000-C000-000000000046')
+IID_DISPATCH = GUID.make('00020400-0000-0000-C000-000000000046')
+IID_CPC = GUID.make('B196B284-BAB4-101A-B69C-00AA00341D07')
+IID_EVENTS = GUID.make('34A715A0-6587-11D0-924A-0020AFC7AC4D')
+class RECORD(C.Structure):
+    _fields_ = [('a', P), ('b', P)]
+class VDATA(C.Union):
+    _fields_ = [('ptr', P), ('i4', I32), ('boolean', I16), ('i8', C.c_int64), ('record', RECORD)]
+class VARIANT(C.Structure):
+    _fields_ = [('vt',U16), ('r1',U16), ('r2',U16), ('r3',U16), ('v', VDATA)]
+class DISPPARAMS(C.Structure):
+    _fields_ = [('rgvarg', C.POINTER(VARIANT)), ('named', C.POINTER(I32)), ('count', U32), ('named_count',U32)]
+
+def hrcheck(hr, label):
+    if hr < 0: raise RuntimeError(f'{label} HRESULT=0x{hr & 0xffffffff:08X}')
+
+def deref(v):
+    for _ in range(4):
+        if v.vt != VT_BYREF|VT_VARIANT or not v.v.ptr: break
+        v=C.cast(v.v.ptr, C.POINTER(VARIANT)).contents
+    return v
+
+def vstr(v):
+    v=deref(v)
+    if v.vt == VT_BSTR and v.v.ptr: return C.wstring_at(v.v.ptr)
+    if v.vt == (VT_BSTR|VT_BYREF) and v.v.ptr:
+        p=C.cast(v.v.ptr,C.POINTER(P))[0]
+        return C.wstring_at(p) if p else ''
+    return ''
+
+def local_url(url, base):
+    if url.lower() == 'about:blank': return True
+    if not base: return False
+    try:
+        a,b=urlsplit(url),urlsplit(base)
+        return a.scheme=='http' and a.hostname=='127.0.0.1' and a.port==b.port and not a.username and not a.password
+    except ValueError: return False
+
+# A controlled, synthetic workload. It contains no drawing-system data.
+HTML2='<!doctype html><html><head><title>Stage2</title></head><body><h2>STAGE 2: HTML OK</h2></body></html>'
+HTML3='''<!doctype html><html><head><title>Stage3</title></head><body><h2>STAGE 3</h2><form id="f" method="post" action="/post3"><input name="probe" value=""><button type="submit">POST</button></form><script>document.getElementById('f').elements['probe'].value='local-test';document.getElementById('f').submit();</script></body></html>'''
+HTML4='''<!doctype html><html><head><title>Stage4</title></head><body><h2>STAGE 4</h2><p>下のボタンでローカルの別窓POSTを試験します。</p><form id="f" method="post" action="/post4"><input name="probe" value=""><button type="button" onclick="go()">ローカル別窓試験</button></form><script>function go(){var w=window.open('','pdfwin');if(!w){return;}var f=document.getElementById('f');f.elements['probe'].value='local-test';f.target='pdfwin';f.submit();}</script></body></html>'''
+HTML4B='''<!doctype html><html><head><title>Stage4b</title></head><body><h2>STAGE 4: POST OK</h2><button onclick="window.open('/page3','page3win')">2回目の別窓を開く</button></body></html>'''
+HTML4C='<!doctype html><html><head><title>Stage4c</title></head><body><h2>STAGE 4: page3 OK</h2></body></html>'
+class LocalHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup(); self.connection.settimeout(3)
+    def log_message(self,*args): pass
+    def html(self, text, status=200):
+        b=text.encode('utf-8'); self.send_response(status); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(b))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        page={'/stage2':HTML2,'/stage3':HTML3,'/stage4':HTML4,'/page3':HTML4C}.get(self.path)
+        if page is None: self.html('Not found',404); return
+        self.server.trace('LOCAL_GET '+self.path[1:]); self.html(page)
+    def do_POST(self):
+        try:
+            n=int(self.headers.get('Content-Length','-1'))
+            if not 0<=n<=4096: self.html('Invalid length',400); return
+            b=self.rfile.read(n)
+            valid=(self.path in ('/post3','/post4') and len(b)==n and parse_qs(b.decode('ascii'),keep_blank_values=True)=={'probe':['local-test']})
+        except (ValueError,UnicodeError,OSError): valid=False
+        self.server.trace('LOCAL_POST_VALID='+str(int(valid)))
+        if not valid: self.html('POST INVALID',400); return
+        self.html(HTML4B if self.path=='/post4' else '<h2>STAGE 3: POST OK</h2>')
+
+class Win:
+    def __init__(self):
+        self.F=C.WINFUNCTYPE
+        self.ole=C.WinDLL('ole32'); self.auto=C.WinDLL('oleaut32'); self.user=C.WinDLL('user32',use_last_error=True); self.atl=C.WinDLL('atl')
+        self.ole.OleInitialize.argtypes=[P]; self.ole.OleInitialize.restype=HRESULT
+        self.ole.OleUninitialize.argtypes=[]; self.ole.OleUninitialize.restype=None
+        self.auto.SysAllocString.argtypes=[C.c_wchar_p]; self.auto.SysAllocString.restype=P
+        self.auto.VariantClear.argtypes=[C.POINTER(VARIANT)]; self.auto.VariantClear.restype=HRESULT
+        self.atl.AtlAxWinInit.argtypes=[]; self.atl.AtlAxWinInit.restype=I32
+        self.atl.AtlAxGetControl.argtypes=[P,C.POINTER(P)]; self.atl.AtlAxGetControl.restype=HRESULT
+        self.user.CreateWindowExW.argtypes=[U32,C.c_wchar_p,C.c_wchar_p,U32,I32,I32,I32,I32,P,P,P,P]; self.user.CreateWindowExW.restype=P
+        self.user.MoveWindow.argtypes=[P,I32,I32,I32,I32,I32]; self.user.MoveWindow.restype=I32
+        self.user.DestroyWindow.argtypes=[P]; self.user.DestroyWindow.restype=I32
+        self.user.IsWindow.argtypes=[P]; self.user.IsWindow.restype=I32
+        self.user.ShowWindow.argtypes=[P,I32]; self.user.ShowWindow.restype=I32
+        self.initialized=False
+    def start(self):
+        hrcheck(self.ole.OleInitialize(None),'OleInitialize'); self.initialized=True
+        if not self.atl.AtlAxWinInit(): raise RuntimeError('AtlAxWinInit failed')
+    def close(self):
+        if self.initialized: self.ole.OleUninitialize(); self.initialized=False
+    def call(self, p, slot, restype, argtypes, *args):
+        if not p: raise RuntimeError('COM pointer missing')
+        vt=C.cast(p,C.POINTER(C.POINTER(P))).contents
+        return self.F(restype,P,*argtypes)(vt[slot])(p,*args)
+    def qi(self,p,iid):
+        out=P(); hrcheck(self.call(p,0,HRESULT,[C.POINTER(GUID),C.POINTER(P)],C.byref(iid),C.byref(out)),'QueryInterface'); return out.value
+    def addref(self,p): return self.call(p,1,U32,[])
+    def release(self,p):
+        if p: self.call(p,2,U32,[])
+    def invoke(self,p,dispid,flags,args=()):
+        arr=(VARIANT*len(args))(*reversed(args)); params=DISPPARAMS(arr if args else None,None,len(args),0); result=VARIANT()
+        hr=self.call(p,6,HRESULT,[I32,C.POINTER(GUID),U32,U16,C.POINTER(DISPPARAMS),C.POINTER(VARIANT),P,P],dispid,C.byref(IID_NULL),0,flags,C.byref(params),C.byref(result),None,None)
+        if hr<0: self.auto.VariantClear(C.byref(result)); hrcheck(hr,'Invoke '+str(dispid))
+        return result
+    def prop(self,p,name):
+        names=(C.c_wchar_p*1)(name); out=I32()
+        hrcheck(self.call(p,5,HRESULT,[C.POINTER(GUID),C.POINTER(C.c_wchar_p),U32,U32,C.POINTER(I32)],C.byref(IID_NULL),names,1,0,C.byref(out)),'GetIDsOfNames')
+        return self.invoke(p,out.value,2)
+    def navigate(self,p,url):
+        v=VARIANT(); v.vt=VT_BSTR; v.v.ptr=self.auto.SysAllocString(url)
+        if not v.v.ptr: raise MemoryError('BSTR')
+        missing=VARIANT(); missing.vt=VT_ERROR; missing.v.i4=DISP_E_PARAMNOTFOUND
+        try:
+            r=self.invoke(p,104,1,(v,missing,missing,missing,missing)); self.auto.VariantClear(C.byref(r))
+        finally: self.auto.VariantClear(C.byref(v))
+
+class Sink:
+    # COM IDispatch event sink, kept alive until Unadvise and window destruction.
+    def __init__(self,browser):
+        self.b=browser; self.w=browser.app.win; self.ref=1; self.cp=None; self.cookie=U32(); F=self.w.F
+        @F(HRESULT,P,C.POINTER(GUID),C.POINTER(P))
+        def qi(this,iid,out):
+            if not out: return E_NOINTERFACE
+            out[0]=None
+            if iid and bytes(iid.contents) in (bytes(IID_UNKNOWN),bytes(IID_DISPATCH),bytes(IID_EVENTS)):
+                out[0]=this; self.ref+=1; return S_OK
+            return E_NOINTERFACE
+        @F(U32,P)
+        def add(this): self.ref+=1; return self.ref
+        @F(U32,P)
+        def rel(this): self.ref=max(0,self.ref-1); return self.ref
+        @F(HRESULT,P,C.POINTER(U32))
+        def tic(this,out):
+            if out: out[0]=0
+            return S_OK
+        @F(HRESULT,P,U32,U32,C.POINTER(P))
+        def ti(this,i,l,out): return E_NOTIMPL
+        @F(HRESULT,P,P,P,U32,U32,P)
+        def names(this,i,n,c,l,d): return E_NOTIMPL
+        @F(HRESULT,P,I32,P,U32,U16,C.POINTER(DISPPARAMS),P,P,P)
+        def invoke(this,disp,iid,lcid,flags,params,result,exc,argerr):
+            args=[]
+            try:
+                if params:
+                    dp=params.contents
+                    if dp.count<=32: args=[dp.rgvarg[i] for i in range(dp.count-1,-1,-1)]
+                self.event(disp,args)
+            except BaseException as e:
+                self.b.app.trace('EVENT_ERROR W%d dispid=%d type=%s'%(self.b.id,disp,type(e).__name__))
+                if disp in (250,251,273): self.cancel(args,6 if disp==250 else 1)
+            return S_OK
+        self.callbacks=(qi,add,rel,tic,ti,names,invoke)
+        self.vtable=(P*7)(*[C.cast(x,P).value for x in self.callbacks]); self.obj=(P*1)(C.cast(self.vtable,P).value); self.pointer=C.cast(self.obj,P).value
+    def connect(self):
+        cpc=self.w.qi(self.b.disp,IID_CPC)
+        try:
+            out=P(); hrcheck(self.w.call(cpc,4,HRESULT,[C.POINTER(GUID),C.POINTER(P)],C.byref(IID_EVENTS),C.byref(out)),'FindConnectionPoint'); self.cp=out.value
+        finally: self.w.release(cpc)
+        hrcheck(self.w.call(self.cp,5,HRESULT,[P,C.POINTER(U32)],self.pointer,C.byref(self.cookie)),'Advise')
+        self.b.app.trace('EVENT_SINK_READY W%d'%self.b.id)
+    def close(self):
+        if self.cp:
+            if self.cookie.value: self.w.call(self.cp,6,HRESULT,[U32],self.cookie.value)
+            self.w.release(self.cp); self.cp=None; self.cookie.value=0
+    @staticmethod
+    def cancel(args,i):
+        if i<len(args):
+            v=deref(args[i])
+            if v.vt==VT_BYREF|VT_BOOL and v.v.ptr: C.cast(v.v.ptr,C.POINTER(I16))[0]=-1
+    def event(self,d,a):
+        app=self.b.app; prefix='W%d '%self.b.id
+        if d==250 and len(a)==7:
+            u=vstr(a[1]); post=deref(a[4]); has=bool(post.vt & VT_ARRAY)
+            app.trace(prefix+'BEFORE '+('POST_DATA_PRESENT' if has else 'NO_POST_DATA')+' '+app.route(u))
+            if not local_url(u,app.base): self.cancel(a,6); app.trace(prefix+'NAV_CANCELLED')
+        elif d in (251,273) and len(a)>1:
+            u=vstr(a[4]) if d==273 and len(a)==5 else ''
+            app.trace(prefix+('NEW_WINDOW3' if d==273 else 'NEW_WINDOW2')+' '+app.route(u))
+            if app.stage!=4 or (u and not local_url(u,app.base)) or len(app.browsers)>=6:
+                self.cancel(a,1); app.trace(prefix+'POPUP_CANCELLED'); return
+            v=deref(a[0]); cancel=deref(a[1])
+            if v.vt!=VT_BYREF|VT_DISPATCH or not v.v.ptr or cancel.vt!=VT_BYREF|VT_BOOL or not cancel.v.ptr:
+                self.cancel(a,1); app.trace(prefix+'POPUP_UNEXPECTED_SIGNATURE'); return
+            if C.cast(cancel.v.ptr,C.POINTER(I16))[0] or C.cast(v.v.ptr,C.POINTER(P))[0]:
+                self.cancel(a,1); app.trace(prefix+'POPUP_ALREADY_HANDLED'); return
+            child=app.open_browser(True, popup=True)
+            self.w.addref(child.disp); C.cast(v.v.ptr,C.POINTER(P))[0]=child.disp
+            app.trace(prefix+'POPUP_ATTACHED child=W%d'%child.id)
+            app.root.after_idle(child.show)
+        elif d in (252,259) and len(a)==2:
+            app.trace(prefix+('DOC_COMPLETE' if d==259 else 'NAV_COMPLETE')+' '+app.route(vstr(a[1])))
+            if d==259: app.root.after_idle(self.b.docmode)
+        elif d==271: app.trace(prefix+'NAV_ERROR')
+        elif d==263: self.cancel(a,1); app.trace(prefix+'WINDOW_CLOSE_REQUEST')
+        elif d in (106,104): app.trace(prefix+('DOWNLOAD_BEGIN' if d==106 else 'DOWNLOAD_COMPLETE'))
+
+class Browser:
+    def __init__(self,app,id,events,popup=False):
+        self.app=app; self.id=id; self.hwnd=None; self.disp=None; self.sink=None; self.closed=False
+        self.top=tk.Toplevel(app.root); self.top.title('MSHTML Probe W%d'%id); self.top.geometry('800x560'); self.top.protocol('WM_DELETE_WINDOW',app.stop)
+        if popup: self.top.withdraw()
+        self.frame=tk.Frame(self.top,bg='white'); self.frame.pack(fill='both',expand=True); self.top.update_idletasks()
+        self.frame.bind('<Configure>',self.resize)
+        w=app.win; app.trace('CREATE_AX_BEGIN W%d'%id)
+        self.hwnd=w.user.CreateWindowExW(0,'AtlAxWin','Shell.Explorer.2',0x40000000|0x10000000|0x02000000|0x04000000,0,0,max(1,self.frame.winfo_width()),max(1,self.frame.winfo_height()),self.frame.winfo_id(),None,None,None)
+        if not self.hwnd: raise OSError('CreateWindowExW error=%d'%C.get_last_error())
+        app.trace('CREATE_AX_OK W%d'%id); unk=P(); hrcheck(w.atl.AtlAxGetControl(self.hwnd,C.byref(unk)),'AtlAxGetControl')
+        try: self.disp=w.qi(unk.value,IID_DISPATCH)
+        finally: w.release(unk.value)
+        app.trace('CONTROL_DISPATCH_OK W%d'%id)
+        if events:
+            app.trace('ATTACH_BEGIN W%d'%id); self.sink=Sink(self); self.sink.connect()
+    def show(self):
+        if not self.closed: self.top.deiconify(); self.resize()
+    def resize(self,event=None):
+        if not self.closed and self.hwnd: self.app.win.user.MoveWindow(self.hwnd,0,0,max(1,self.frame.winfo_width()),max(1,self.frame.winfo_height()),1)
+    def navigate(self,url):
+        if not local_url(url,self.app.base): raise RuntimeError('local navigation only')
+        self.app.trace('NAVIGATE_BEGIN W%d'%self.id); self.app.win.navigate(self.disp,url); self.app.trace('NAVIGATE_RETURN W%d'%self.id)
+    def docmode(self):
+        if self.closed or not self.disp: return
+        w=self.app.win; doc=None; mode=None
+        try:
+            doc=w.prop(self.disp,'Document')
+            if doc.vt==VT_DISPATCH and doc.v.ptr:
+                mode=w.prop(doc.v.ptr,'documentMode')
+                self.app.trace('DOCMODE W%d documentMode=%s'%(self.id,str(mode.v.i4) if mode.vt==VT_I4 else 'unknown'))
+        except Exception: self.app.trace('DOCMODE W%d unavailable'%self.id)
+        finally:
+            if mode is not None: w.auto.VariantClear(C.byref(mode))
+            if doc is not None: w.auto.VariantClear(C.byref(doc))
+    def close(self):
+        if self.closed: return
+        self.closed=True; w=self.app.win
+        if self.sink:
+            try: self.sink.close()
+            except Exception: self.app.trace('UNADVISE_ERROR W%d'%self.id)
+        if self.hwnd and w.user.IsWindow(self.hwnd): w.user.DestroyWindow(self.hwnd)
+        if self.disp: w.release(self.disp); self.disp=None
+        if self.top.winfo_exists(): self.top.destroy()
+        self.app.trace('WINDOW_CLOSED W%d'%self.id)
+
+class App:
+    def __init__(self,root,log):
+        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0
+        root.title('MSHTML Probe v'+VERSION+' - ローカル診断'); root.geometry('810x500'); root.protocol('WM_DELETE_WINDOW',self.quit)
+        panel=ttk.Frame(root,padding=10); panel.pack(fill='x'); self.choice=tk.StringVar(value='1: ブラウザ生成のみ')
+        ttk.Label(panel,text='ローカル試験（社内URLは使いません）').pack(anchor='w')
+        ttk.Combobox(panel,state='readonly',textvariable=self.choice,values=['1: ブラウザ生成のみ','2: ローカルHTML','3: COM基本 + 同一窓POST','4: COM + 別窓POST'],width=35).pack(side='left',padx=3,pady=8)
+        ttk.Button(panel,text='試験開始',command=self.run).pack(side='left',padx=3); ttk.Button(panel,text='停止',command=self.stop).pack(side='left',padx=3)
+        ttk.Button(panel,text='ログコピー',command=self.copy).pack(side='left',padx=3)
+        self.text=tk.Text(root,wrap='none',font=('Consolas',10)); self.text.pack(fill='both',expand=True,padx=10,pady=5)
+        ttk.Label(root,text='ログ: startup_diag.txt（EXEと同じフォルダ）').pack(anchor='w',padx=10,pady=5)
+        self.trace('APP_READY arch=%d'%(C.sizeof(P)*8)); root.after(150,self.refresh)
+    def trace(self,s):
+        with self.lock:
+            self.log.write('[%.2fs] %s\n'%(time.monotonic()-self.start_time,s)); self.log.flush()
+    def refresh(self):
+        try:
+            with self.lock: raw=LOG.read_text(encoding='utf-8',errors='replace')
+            if len(raw)!=self.shown: self.text.delete('1.0','end'); self.text.insert('end',raw); self.text.see('end'); self.shown=len(raw)
+        except OSError: pass
+        self.root.after(200,self.refresh)
+    def copy(self):
+        self.root.clipboard_clear(); self.root.clipboard_append(self.text.get('1.0','end-1c'))
+    def route(self,u):
+        if not u or u.lower()=='about:blank': return 'BLANK'
+        if local_url(u,self.base):
+            p=urlsplit(u).path
+            return p if p in ('/stage2','/stage3','/stage4','/post3','/post4','/page3') else 'LOCAL_OTHER'
+        return 'NONLOCAL'
+    def open_browser(self,events,popup=False):
+        # Keep partially-created object reachable for cleanup on errors.
+        b=Browser.__new__(Browser); self.browsers.append(b)
+        try: Browser.__init__(b,self,len(self.browsers),events,popup)
+        except BaseException:
+            self.trace('BROWSER_CREATE_FAILED'); raise
+        return b
+    def run(self):
+        self.stop(); self.stage=int(self.choice.get()[0]); self.trace('LOCAL_TEST_START stage=%d'%self.stage)
+        try:
+            if self.win is None:
+                self.trace('ATL_LOAD_BEGIN'); w=Win()
+                try: w.start()
+                except BaseException:
+                    w.close(); raise
+                self.win=w; self.trace('ATL_INIT_OK')
+            if self.stage>=2:
+                self.trace('LOCAL_SERVER_START_BEGIN'); self.server=ThreadingHTTPServer(('127.0.0.1',0),LocalHandler); self.server.trace=self.trace; self.base='http://127.0.0.1:%d'%self.server.server_port
+                self.thread=threading.Thread(target=self.server.serve_forever,daemon=True); self.thread.start(); self.trace('LOCAL_SERVER_READY')
+            b=self.open_browser(self.stage>=3)
+            b.navigate('about:blank' if self.stage==1 else self.base+'/stage%d'%self.stage)
+            self.trace('STAGE_START_RETURN')
+            if self.stage==2: self.root.after(1200,b.docmode)
+        except Exception as e:
+            self.trace('STAGE_ERROR type='+type(e).__name__+' '+str(e)[:180]); messagebox.showerror('試験エラー','初期化または起動に失敗しました。startup_diag.txt を確認してください。'); self.stop()
+    def stop(self):
+        if self.browsers or self.server: self.trace('STOP_BEGIN')
+        for b in reversed(self.browsers):
+            try: b.close()
+            except Exception: self.trace('CLEANUP_ERROR')
+        self.retired.extend(self.browsers); self.browsers=[]
+        if self.server:
+            if self.thread and self.thread.is_alive(): self.server.shutdown()
+            self.server.server_close(); self.server=None; self.thread=None
+        self.base=''; self.stage=0
+    def quit(self):
+        self.stop()
+        if self.win: self.win.close()
+        self.trace('APP_EXIT'); self.root.destroy()
+
+def main():
+    if os.name!='nt': raise SystemExit('Windows only')
+    # Retain prior crash trace instead of silently replacing it.
+    try:
+        if LOG.exists(): LOG.replace(BASE/'startup_diag_previous.txt')
+        log=LOG.open('w',encoding='utf-8',buffering=1)
+    except OSError:
+        r=tk.Tk(); r.withdraw(); messagebox.showerror('起動失敗','EXEと同じフォルダにログを書き込めません。'); r.destroy(); return
+    with log:
+        log.write('START v'+VERSION+'\n'); log.flush(); faulthandler.enable(file=log,all_threads=True)
+        try:
+            root=tk.Tk(); app=App(root,log); root.mainloop()
+        except BaseException as e:
+            log.write('FATAL '+type(e).__name__+'\n'); log.flush(); raise
+        finally: faulthandler.disable()
+
+if __name__=='__main__': main()
