@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.12 Python-only, Windows. Local diagnostics and one authorized drawing observation.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.12_Python.py
+"""MSHTML Probe v0.13 Python-only, Windows. Local diagnostics and one authorized drawing observation.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.13_Python.py
 No C# / .NET / pywin32 / comtypes. No policy changes. Opt-in single GET handoff, no automatic retry.
 """
 import ctypes as C
@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.12 Python'
+VERSION = '0.13 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -139,6 +139,25 @@ def get_candidate(u,post_vt,post_i4,target,disp_matches):
             (post_vt in (0,1) or (post_vt==VT_ERROR and post_i4==DISP_E_PARAMNOTFOUND))
             and target in ('','_self','_top','_blank') and disp_matches)
 
+def drawing_get_checks(u, post_vt, post_i4, target, disp_matches, expected, approved):
+    # A NewWindow3 URL is a hint, not the actual method/URL of BeforeNavigate2.
+    # Accept only an observed, cancelled top-level GET, in the approved drawing flow.
+    # A named target can be present even in the assigned top-level browser.
+    target_ok=(target in ('','_self','_top','_blank') or
+               (0<len(target)<=256 and not target.startswith('_') and
+                not any(ord(c)<32 or ord(c)==127 for c in target)))
+    origin=web_origin(u); source_origin=web_origin(expected)
+    return {
+        'top': bool(disp_matches),
+        'empty_post': post_vt in (0,1) or (post_vt==VT_ERROR and post_i4==DISP_E_PARAMNOTFOUND),
+        'target_ok': target_ok,
+        'approved': origin is not None and origin in approved and source_origin in approved,
+        'no_fragment': origin is not None and not urlsplit(u).fragment,
+    }
+
+def local_endpoint_display(u):
+    return (origin_display(u) or '')+(urlsplit(u).path or '/') if web_origin(u) else '（未検出）'
+
 def pdf_signature(data):
     return data.startswith(b'%PDF-') and b'%%EOF' in data[-2048:]
 
@@ -155,7 +174,7 @@ def direct_get(url,allowed_origins,trace):
         if not val: raise DirectError(name+' error='+str(C.get_last_error()))
         return val
     try:
-        h=checked(op('MSHTMLProbe/0.12',0,None,None,0),'InternetOpen'); handles.append(h)
+        h=checked(op('MSHTMLProbe/0.13',0,None,None,0),'InternetOpen'); handles.append(h)
         for k,ms in ((2,15000),(5,15000),(6,60000)):
             v=U32(ms); checked(opt(h,k,C.byref(v),4),'InternetSetOption')
         scheme,host,port=web_origin(url); p=urlsplit(url); obj=(p.path or '/')+('?' + p.query if p.query else '')
@@ -312,6 +331,7 @@ class Sink:
                 app.post_windows.add(self.b.id)
             if not app.allowed(u):
                 self.cancel(a,6); app.note_blocked(u); app.trace(prefix+'NAV_CANCELLED reason=outside_approved_origin')
+                if app.test_kind=='7' and self.b.id==app.direct_window: app.direct_failed=True
             elif app.direct and web_origin(u):
                 if app.held is not None:
                     if not self.cancel(a,6): app.direct_failed=True
@@ -320,7 +340,15 @@ class Sink:
                     disp=deref(a[0]); same=(disp.vt==VT_DISPATCH and disp.v.ptr==self.b.disp)
                     if not self.cancel(a,6):
                         app.direct_failed=True; app.trace(prefix+'DIRECT_CANCEL_UNCONFIRMED'); return
-                    if not get_candidate(u,post.vt,post.v.i4,target,same) or (app.direct_expected and u!=app.direct_expected):
+                    if app.test_kind=='7':
+                        checks=drawing_get_checks(u,post.vt,post.v.i4,target,same,app.direct_expected,app.origins)
+                        app.trace(prefix+'DIRECT_CANDIDATE source=%s actual=%s target=%s url_equal=%d same_origin=%d '%(
+                            app.route(app.direct_expected),route,target_kind,u==app.direct_expected,
+                            web_origin(u)==web_origin(app.direct_expected))+
+                            ' '.join('%s=%d'%(key,value) for key,value in checks.items()))
+                        if not all(checks.values()):
+                            app.direct_failed=True; app.trace(prefix+'DIRECT_CANDIDATE_REJECTED top=%d post_vt=%d'%(same,post.vt)); return
+                    elif not get_candidate(u,post.vt,post.v.i4,target,same) or (app.direct_expected and u!=app.direct_expected):
                         app.direct_failed=True; app.trace(prefix+'DIRECT_CANDIDATE_REJECTED top=%d post_vt=%d'%(same,post.vt)); return
                     if app.direct_failed: return
                     app.held=(u,self.b.id); app.trace(prefix+'DIRECT_GET_HELD '+route+' headers_present='+str(int(bool(vstr(a[5])))))
@@ -466,8 +494,11 @@ class App:
         self.held_display=tk.StringVar(value='（未検出）')
         ttk.Label(inputs,text='保留GET（端末内のみ）').grid(row=5,column=0,sticky='w',padx=3,pady=3)
         ttk.Entry(inputs,textvariable=self.held_display,state='readonly').grid(row=5,column=1,sticky='ew',padx=3,pady=3)
-        ttk.Label(inputs,text='正規PDF配信先か確認後、GET実行。パラメータは非表示。再送なし。').grid(row=6,column=1,sticky='w')
-        self.get_button=ttk.Button(inputs,text='保留GETを1回実行',command=self.execute_direct,state='disabled'); self.get_button.grid(row=7,column=1,sticky='w',padx=3,pady=4)
+        self.source_display=tk.StringVar(value='（未検出）')
+        ttk.Label(inputs,text='別窓要求時の接続先（端末内のみ）').grid(row=6,column=0,sticky='w',padx=3,pady=3)
+        ttk.Entry(inputs,textvariable=self.source_display,state='readonly').grid(row=6,column=1,sticky='ew',padx=3,pady=3)
+        ttk.Label(inputs,text='実遷移と別窓要求は異なる場合があります。正規PDF配信先を確認。クエリ非表示・再送なし。').grid(row=7,column=1,sticky='w')
+        self.get_button=ttk.Button(inputs,text='保留GETを1回実行',command=self.execute_direct,state='disabled'); self.get_button.grid(row=8,column=1,sticky='w',padx=3,pady=4)
         controls=ttk.Frame(root,padding=(10,0)); controls.pack(fill='x')
         self.status=tk.StringVar(value='試験を選択してください')
         ttk.Label(controls,textvariable=self.status).pack(side='left')
@@ -489,7 +520,8 @@ class App:
         if not self.held or self.direct_busy or self.direct_done or self.direct_failed: return
         held=self.held; token=self.test_token; u,_=held; local=self.stage==6; path=None
         if not local:
-            if not messagebox.askyesno('GET確認','保留された接続先は正規PDF配信先であり、この取得方法が社内で許可されていますか？\nブラウザ遷移は中止済みです。GETを1回だけ試し、失敗時は再送しません。'): return
+            difference='\n別窓要求時と実遷移のURLが異なります。通常閲覧の正規PDF配信先と確認できない場合は中止してください。' if u!=self.direct_expected else ''
+            if not messagebox.askyesno('GET確認','実遷移先（クエリ非表示）：\n'+local_endpoint_display(u)+difference+'\n正規PDF配信先であり、この取得方法が社内で許可されていますか？\nブラウザ遷移は中止済みです。GETを1回だけ試し、失敗時は再送しません。',default='no'): return
             name=filedialog.asksaveasfilename(title='PDF保存先（上書きしません）',defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
             if not name: return
             path=Path(name)
@@ -522,9 +554,10 @@ class App:
     def refresh(self):
         if self.direct_result is not None:
             self.status.set(self.direct_result); self.direct_result=None; self.direct_busy=False
+        self.source_display.set(local_endpoint_display(self.direct_expected))
         if self.held:
-            u,_=self.held; p=urlsplit(u)
-            self.held_display.set((origin_display(u) or '')+(p.path or '/'))
+            u,_=self.held
+            self.held_display.set(local_endpoint_display(u))
             if not self.direct_done and not self.direct_failed:
                 self.get_button.configure(state='normal'); self.status.set('GET保留中。正規配信先を確認してください')
         else: self.held_display.set('（未検出）')
