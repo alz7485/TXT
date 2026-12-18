@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.10 Python-only, Windows. Local diagnostics and one authorized drawing observation.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.10_Python.py
-No C# / .NET / pywin32 / comtypes. No policy changes, no automatic PDF save.
+"""MSHTML Probe v0.11 Python-only, Windows. Local diagnostics and one authorized drawing observation.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.11_Python.py
+No C# / .NET / pywin32 / comtypes. No policy changes. Opt-in single GET handoff, no automatic retry.
 """
 import ctypes as C
 import sys, os, time, uuid, threading, faulthandler
@@ -9,9 +9,9 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 
-VERSION = '0.10 Python'
+VERSION = '0.11 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -93,6 +93,8 @@ HTML3='''<!doctype html><html><head><title>Stage3</title></head><body><h2>STAGE 
 HTML4='''<!doctype html><html><head><title>Stage4</title></head><body><h2>STAGE 4</h2><p>下のボタンでローカルの別窓POSTを試験します。</p><form id="f" method="post" action="/post4"><input name="probe" value=""><button type="button" onclick="go()">ローカル別窓試験</button></form><script>function go(){var w=window.open('','pdfwin');if(!w){return;}var f=document.getElementById('f');f.elements['probe'].value='local-test';f.target='pdfwin';f.submit();}</script></body></html>'''
 HTML4B='''<!doctype html><html><head><title>Stage4b</title></head><body><h2>STAGE 4: POST OK</h2><button onclick="window.open('/page3','page3win')">2回目の別窓を開く</button></body></html>'''
 HTML4C='<!doctype html><html><head><title>Stage4c</title></head><body><h2>STAGE 4: page3 OK</h2></body></html>'
+HTML6="""<!doctype html><html><body><h2>STAGE 6</h2><button onclick="window.open('/localpdf','_blank')">ローカルGET引継ぎ</button></body></html>"""
+LOCAL_PDF=b'%PDF-1.4\n% synthetic local probe payload\n%%EOF\n'
 class LocalHandler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup(); self.connection.settimeout(3)
@@ -100,6 +102,18 @@ class LocalHandler(BaseHTTPRequestHandler):
     def html(self, text, status=200):
         b=text.encode('utf-8'); self.send_response(status); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(b))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
+        if self.path=='/stage6':
+            b=HTML6.encode('utf-8'); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(b))); self.send_header('Set-Cookie','probe_session='+self.server.cookie+'; Path=/; HttpOnly'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b); self.server.trace('LOCAL_SESSION_SET'); return
+        if self.path=='/localpdf':
+            from http.cookies import SimpleCookie
+            try:
+                c=SimpleCookie(self.headers.get('Cookie','')); ok='probe_session' in c and c['probe_session'].value==self.server.cookie
+            except Exception: ok=False
+            with self.server.count_lock:
+                self.server.get_count+=1; count=self.server.get_count; self.server.cookie_ok=ok
+            self.server.trace('LOCAL_PDF_GET count=%d cookie_ok=%d'%(count,ok))
+            if not ok: self.html('Local cookie missing',403); return
+            self.send_response(200); self.send_header('Content-Type','application/pdf'); self.send_header('Content-Length',str(len(LOCAL_PDF))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(LOCAL_PDF); return
         page={'/stage2':HTML2,'/stage3':HTML3,'/stage4':HTML4,'/page3':HTML4C}.get(self.path)
         if page is None: self.html('Not found',404); return
         self.server.trace('LOCAL_GET '+self.path[1:]); self.html(page)
@@ -115,6 +129,72 @@ class LocalHandler(BaseHTTPRequestHandler):
         if valid: self.server.post_ok.set()
         if not valid: self.html('POST INVALID',400); return
         self.html(HTML4B if self.path=='/post4' else '<h2>STAGE 3: POST OK</h2>')
+
+class DirectError(Exception):
+    pass
+
+def get_candidate(u,post_vt,post_i4,target,disp_matches):
+    return (web_origin(u) is not None and not urlsplit(u).fragment and
+            (post_vt in (0,1) or (post_vt==VT_ERROR and post_i4==DISP_E_PARAMNOTFOUND))
+            and target in ('','_self','_top','_blank') and disp_matches)
+
+def pdf_signature(data):
+    return data.startswith(b'%PDF-') and b'%%EOF' in data[-2048:]
+
+def direct_get(url,allowed_origins,trace):
+    # Same process as MSHTML. Normal WinINet proxy, authentication and cookie handling.
+    # No Cookie export, TLS exceptions, redirect following, or credential injection.
+    if web_origin(url) not in allowed_origins or urlsplit(url).fragment:
+        raise DirectError('UNAPPROVED_URL')
+    w=C.WinDLL('wininet',use_last_error=True); S=C.c_wchar_p
+    def api(n,ret,args):
+        f=getattr(w,n); f.restype=ret; f.argtypes=args; return f
+    op=api('InternetOpenW',P,[S,U32,S,S,U32]); conn=api('InternetConnectW',P,[P,S,U16,S,S,U32,U32,C.c_size_t]); req=api('HttpOpenRequestW',P,[P,S,S,S,S,C.POINTER(S),U32,C.c_size_t]); send=api('HttpSendRequestW',I32,[P,S,U32,P,U32]); query=api('HttpQueryInfoW',I32,[P,U32,P,C.POINTER(U32),C.POINTER(U32)]); read=api('InternetReadFile',I32,[P,P,U32,C.POINTER(U32)]); opt=api('InternetSetOptionW',I32,[P,U32,P,U32]); close=api('InternetCloseHandle',I32,[P]); handles=[]
+    def checked(val,name):
+        if not val: raise DirectError(name+' error='+str(C.get_last_error()))
+        return val
+    try:
+        h=checked(op('MSHTMLProbe/0.11',0,None,None,0),'InternetOpen'); handles.append(h)
+        for k,ms in ((2,15000),(5,15000),(6,60000)):
+            v=U32(ms); checked(opt(h,k,C.byref(v),4),'InternetSetOption')
+        scheme,host,port=web_origin(url); p=urlsplit(url); obj=(p.path or '/')+('?' + p.query if p.query else '')
+        c=checked(conn(h,host,port,None,None,3,0,0),'InternetConnect'); handles.append(c)
+        flags=0x80000000|0x04000000|0x00400000|0x00200000|0x00000200
+        if scheme=='https': flags|=0x00800000
+        accept=(S*3)('application/pdf','*/*',None)
+        r=checked(req(c,'GET',obj,None,None,accept,flags,0),'HttpOpenRequest'); handles.append(r)
+        trace('DIRECT_GET_SEND_ONCE'); checked(send(r,None,0,None,0),'HttpSendRequest')
+        status=U32(); size=U32(4); checked(query(r,19|0x20000000,C.byref(status),C.byref(size),None),'HTTP_STATUS')
+        buf=C.create_unicode_buffer(512); size=U32(C.sizeof(buf)); content=''
+        if query(r,1,buf,C.byref(size),None): content=buf.value.split(';',1)[0].strip().lower()
+        category={'application/pdf':'pdf','application/octet-stream':'octet-stream','text/html':'html'}.get(content,'other_or_missing')
+        trace('DIRECT_HTTP status=%d type=%s'%(status.value,category))
+        if status.value!=200: raise DirectError('HTTP_STATUS_NOT_200')
+        if category not in ('pdf','octet-stream','other_or_missing'): raise DirectError('NOT_PDF_CONTENT_TYPE')
+        # Require PDF magic before buffering the response. No HTML or credentials saved.
+        data=bytearray(); block=C.create_string_buffer(65536); n=U32(); cap=128*1024*1024
+        while True:
+            checked(read(r,block,len(block),C.byref(n)),'InternetReadFile')
+            if not n.value: break
+            data.extend(block.raw[:n.value])
+            if len(data)>=5 and not data.startswith(b'%PDF-'): raise DirectError('NOT_PDF_SIGNATURE')
+            if len(data)>cap: raise DirectError('PDF_SIZE_LIMIT')
+        if not pdf_signature(data): raise DirectError('PDF_SIGNATURE_OR_EOF_INVALID')
+        trace('DIRECT_PDF_SIGNATURE_OK bytes=%d'%len(data))
+        return data
+    finally:
+        for h in reversed(handles): close(h)
+
+def exclusive_save(path,data):
+    created=False
+    try:
+        with open(path,'xb') as f:
+            created=True; f.write(data); f.flush(); os.fsync(f.fileno())
+    except BaseException:
+        if created:
+            try: os.unlink(path)
+            except OSError: pass
+        raise
 
 class Win:
     def __init__(self):
@@ -216,7 +296,9 @@ class Sink:
     def cancel(args,i):
         if i<len(args):
             v=deref(args[i])
-            if v.vt==VT_BYREF|VT_BOOL and v.v.ptr: C.cast(v.v.ptr,C.POINTER(I16))[0]=-1
+            if v.vt==VT_BYREF|VT_BOOL and v.v.ptr:
+                C.cast(v.v.ptr,C.POINTER(I16))[0]=-1; return True
+        return False
     def event(self,d,a):
         app=self.b.app; prefix='W%d '%self.b.id
         if d==250 and len(a)==7:
@@ -229,6 +311,18 @@ class Sink:
                 app.post_windows.add(self.b.id)
             if not app.allowed(u):
                 self.cancel(a,6); app.note_blocked(u); app.trace(prefix+'NAV_CANCELLED reason=outside_approved_origin')
+            elif app.direct and web_origin(u):
+                if app.held is not None:
+                    if not self.cancel(a,6): app.direct_failed=True
+                    app.trace(prefix+'DIRECT_FURTHER_NAV_CANCELLED'); return
+                if self.b.id==app.direct_window:
+                    disp=deref(a[0]); same=(disp.vt==VT_DISPATCH and disp.v.ptr==self.b.disp)
+                    if not self.cancel(a,6):
+                        app.direct_failed=True; app.trace(prefix+'DIRECT_CANCEL_UNCONFIRMED'); return
+                    if not get_candidate(u,post.vt,post.v.i4,target,same) or (app.direct_expected and u!=app.direct_expected):
+                        app.direct_failed=True; app.trace(prefix+'DIRECT_CANDIDATE_REJECTED top=%d post_vt=%d'%(same,post.vt)); return
+                    if app.direct_failed: return
+                    app.held=(u,self.b.id); app.trace(prefix+'DIRECT_GET_HELD '+route+' headers_present='+str(int(bool(vstr(a[5])))))
         elif d in (251,273) and len(a)>1:
             u=vstr(a[4]) if d==273 and len(a)==5 else ''
             route=app.route(u)
@@ -237,7 +331,7 @@ class Sink:
             context=app.route(vstr(a[3])) if d==273 and len(a)==5 else 'unknown'
             app.popup_requests+=1
             app.trace(prefix+('NEW_WINDOW3' if d==273 else 'NEW_WINDOW2')+' '+route+' request=%d remaining=%d flags=%s context=%s'%(app.popup_requests,len(app.popup_pool),flag_text,context))
-            if app.stage not in (4,5) or (u and not app.allowed(u)):
+            if app.stage not in (4,5,6) or (u and not app.allowed(u)) or (app.direct and app.held is not None):
                 self.cancel(a,1); app.note_blocked(u); app.trace(prefix+'POPUP_CANCELLED'); return
             v=deref(a[0]); cancel=deref(a[1])
             if v.vt!=VT_BYREF|VT_DISPATCH or not v.v.ptr or cancel.vt!=VT_BYREF|VT_BOOL or not cancel.v.ptr:
@@ -248,6 +342,9 @@ class Sink:
             if not app.popup_pool:
                 self.cancel(a,1); app.pool_exhausted=True; app.trace(prefix+'POPUP_POOL_EMPTY request=%d route=%s'%(app.popup_requests,route)); return
             child=app.popup_pool.pop(0)
+            if app.direct and app.popup_requests==(1 if app.stage==6 else 2):
+                app.direct_window=child.id; app.direct_expected=u if web_origin(u) else ''
+                app.trace('DIRECT_TARGET_WINDOW W%d'%child.id)
             app.trace(prefix+'POPUP_ASSIGN_BEGIN child=W%d'%child.id)
             self.w.addref(child.disp)
             C.cast(v.v.ptr,C.POINTER(P))[0]=child.disp
@@ -256,6 +353,8 @@ class Sink:
             app.pending_show.append(child)
             app.trace(prefix+'POPUP_CALLBACK_RETURN child=W%d'%child.id)
         elif d in (252,259) and len(a)==2:
+            if app.direct and app.held and vstr(a[1])==app.held[0]:
+                app.direct_failed=True; app.trace(prefix+'DIRECT_BROWSER_NAV_COMPLETED_UNEXPECTEDLY')
             app.trace(prefix+('DOC_COMPLETE' if d==259 else 'NAV_COMPLETE')+' '+app.route(vstr(a[1])))
             if d==259 and app.route(vstr(a[1]))=='/page3':
                 app.page3_doc=True; app.page3_windows.add(self.b.id)
@@ -335,10 +434,11 @@ def stage4_summary(assignments, post_windows, page3_windows):
 class App:
     def __init__(self,root,log):
         self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False; self.popup_pool=[]; self.pending_show=[]; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.origins=set(); self.url_ids={}; self.blocked_origins=[]; self.blocked_other=False
-        root.title('MSHTML Probe v'+VERSION+' - 閲覧観測'); root.geometry('880x590'); root.protocol('WM_DELETE_WINDOW',self.quit)
+        self.direct=False; self.direct_window=None; self.direct_expected=''; self.held=None; self.direct_failed=False; self.direct_busy=False; self.direct_done=False; self.direct_result=None
+        root.title('MSHTML Probe v'+VERSION+' - GET引継ぎ'); root.geometry('940x690'); root.protocol('WM_DELETE_WINDOW',self.quit)
         panel=ttk.Frame(root,padding=10); panel.pack(fill='x'); self.choice=tk.StringVar(value='1: ブラウザ生成のみ')
         ttk.Label(panel,text='ローカル試験 / 許可済み図面1件の閲覧観測').pack(anchor='w')
-        ttk.Combobox(panel,state='readonly',textvariable=self.choice,values=['1: ブラウザ生成のみ','2: ローカルHTML','3A: 同一窓POST（COMイベントなし）','3B: 同一窓POST（COMイベントあり）','4: COM + 別窓POST','5: 図面1件の閲覧観測'],width=35).pack(side='left',padx=3,pady=8)
+        ttk.Combobox(panel,state='readonly',textvariable=self.choice,values=['1: ブラウザ生成のみ','2: ローカルHTML','3A: 同一窓POST（COMイベントなし）','3B: 同一窓POST（COMイベントあり）','4: COM + 別窓POST','5: 図面1件の閲覧観測','6: ローカルGET引継ぎ','7: 図面1件GET引継ぎ'],width=35).pack(side='left',padx=3,pady=8)
         ttk.Button(panel,text='試験開始',command=self.run).pack(side='left',padx=3); ttk.Button(panel,text='停止',command=self.stop).pack(side='left',padx=3)
         ttk.Button(panel,text='ログコピー',command=self.copy).pack(side='left',padx=3)
         inputs=ttk.Frame(root,padding=(10,0)); inputs.pack(fill='x'); inputs.columnconfigure(1,weight=1)
@@ -352,6 +452,11 @@ class App:
         ttk.Label(inputs,text='遮断された接続先（端末内のみ）').grid(row=3,column=0,sticky='w',padx=3,pady=3)
         ttk.Entry(inputs,textvariable=self.blocked_display,state='readonly').grid(row=3,column=1,sticky='ew',padx=3,pady=3)
         ttk.Label(inputs,text='正規の接続先か社内で確認してください。ログに保存せず、自動許可もしません。').grid(row=4,column=1,sticky='w')
+        self.held_display=tk.StringVar(value='（未検出）')
+        ttk.Label(inputs,text='保留GET（端末内のみ）').grid(row=5,column=0,sticky='w',padx=3,pady=3)
+        ttk.Entry(inputs,textvariable=self.held_display,state='readonly').grid(row=5,column=1,sticky='ew',padx=3,pady=3)
+        ttk.Label(inputs,text='正規PDF配信先か確認後、GET実行。パラメータは非表示。再送なし。').grid(row=6,column=1,sticky='w')
+        self.get_button=ttk.Button(inputs,text='保留GETを1回実行',command=self.execute_direct,state='disabled'); self.get_button.grid(row=7,column=1,sticky='w',padx=3,pady=4)
         controls=ttk.Frame(root,padding=(10,0)); controls.pack(fill='x')
         self.status=tk.StringVar(value='試験を選択してください')
         ttk.Label(controls,textvariable=self.status).pack(side='left')
@@ -369,7 +474,47 @@ class App:
         item=origin_display(u)
         if item is None: self.blocked_other=True
         elif item not in self.blocked_origins: self.blocked_origins.append(item)
+    def execute_direct(self):
+        if not self.held or self.direct_busy or self.direct_done or self.direct_failed: return
+        held=self.held; token=self.test_token; u,_=held; local=self.stage==6; path=None
+        if not local:
+            if not messagebox.askyesno('GET確認','保留された接続先は正規PDF配信先であり、この取得方法が社内で許可されていますか？\nブラウザ遷移は中止済みです。GETを1回だけ試し、失敗時は再送しません。'): return
+            name=filedialog.asksaveasfilename(title='PDF保存先（上書きしません）',defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
+            if not name: return
+            path=Path(name)
+            if path.exists() or path.suffix.lower()!='.pdf': messagebox.showerror('保存先','存在しないPDFファイル名を指定してください。'); return
+        if self.test_token!=token or self.held!=held or self.direct_failed or self.direct_done or self.direct_busy: return
+        if local:
+            with self.server.count_lock: already=self.server.get_count
+            if already:
+                self.direct_failed=True; self.trace('LOCAL_GET_ALREADY_RECEIVED count=%d'%already); return
+        origins=set(self.origins) if not local else {web_origin(self.base)}
+        self.direct_busy=True; self.direct_done=True; self.get_button.configure(state='disabled'); self.status.set('WinINet GET実行中（再送なし）')
+        def worker():
+            result='失敗：ログを確認してください'
+            try:
+                data=direct_get(u,origins,self.trace)
+                if local:
+                    with self.server.count_lock: ok=self.server.get_count==1 and self.server.cookie_ok and data==LOCAL_PDF
+                    self.trace('LOCAL_HANDOFF_RESULT='+('PASS' if ok else 'FAIL'))
+                    result='ローカルGET引継ぎ成功' if ok else 'ローカルGET引継ぎ失敗'
+                else:
+                    exclusive_save(path,data); self.trace('DIRECT_SAVE_OK'); result='保存成功。図番・ページ数・スタンプを確認してください'
+            except DirectError as e: self.trace('DIRECT_STOP '+str(e))
+            except Exception as e: self.trace('DIRECT_STOP type='+type(e).__name__)
+            finally: self.direct_result=result
+        threading.Thread(target=worker,daemon=True).start()
     def refresh(self):
+        if self.direct_result is not None:
+            self.status.set(self.direct_result); self.direct_result=None; self.direct_busy=False
+        if self.held:
+            u,_=self.held; p=urlsplit(u)
+            self.held_display.set((origin_display(u) or '')+(p.path or '/'))
+            if not self.direct_done and not self.direct_failed:
+                self.get_button.configure(state='normal'); self.status.set('GET保留中。正規配信先を確認してください')
+        else: self.held_display.set('（未検出）')
+        if self.direct_failed:
+            self.get_button.configure(state='disabled'); self.status.set('GET候補の安全確認に失敗。ログを確認してください')
         display='  '.join(self.blocked_origins)
         if self.blocked_other: display+=( '  ' if display else '')+'（HTTP/HTTPS以外または不正形式）'
         self.blocked_display.set(display or '（未検出）')
@@ -433,7 +578,7 @@ class App:
             return self.url_ids[u]
         if local_url(u,self.base):
             p=urlsplit(u).path
-            return p if p in ('/stage2','/stage3','/stage4','/post3','/post4','/page3') else 'LOCAL_OTHER'
+            return p if p in ('/stage2','/stage3','/stage4','/post3','/post4','/page3','/stage6','/localpdf') else 'LOCAL_OTHER'
         return 'NONLOCAL'
     def open_browser(self,events,popup=False):
         # Keep partially-created object reachable for cleanup on errors.
@@ -443,9 +588,10 @@ class App:
             self.trace('BROWSER_CREATE_FAILED'); raise
         return b
     def run(self):
+        if self.direct_busy: return
         self.stop(); self.test_kind=self.choice.get().split(':',1)[0]
         start_url=''; approved=set()
-        if self.test_kind=='5':
+        if self.test_kind in ('5','7'):
             start_url=self.url.get().strip(); origin=web_origin(start_url)
             if not origin:
                 messagebox.showerror('URL確認','許可済みのHTTP/HTTPS図面URLを入力してください。'); return
@@ -456,7 +602,7 @@ class App:
                     messagebox.showerror('追加許可先','追加許可先はHTTP/HTTPSのオリジンのみ指定してください。'); return
                 approved.add(extra_origin)
             if not messagebox.askyesno('図面1件の確認','社内で許可された図面と閲覧方法ですか？通常の認証・スタンプ処理を変更せずに1件だけ開きます。'): return
-        self.blocked_origins=[]; self.blocked_other=False; self.origins=approved; self.url_ids={}; self.stage=int(self.test_kind[0]); self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.status.set('試験中 '+self.test_kind); self.trace(('DRAWING_TEST_START' if self.stage==5 else 'LOCAL_TEST_START')+' stage='+self.test_kind)
+        self.blocked_origins=[]; self.blocked_other=False; self.origins=approved; self.url_ids={}; self.stage=5 if self.test_kind=='7' else int(self.test_kind[0]); self.direct=self.test_kind in ('6','7'); self.direct_window=None; self.direct_expected=''; self.held=None; self.direct_done=False; self.direct_failed=False; self.direct_result=None; self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.status.set('試験中 '+self.test_kind); self.trace(('DRAWING_TEST_START' if self.stage==5 else 'LOCAL_TEST_START')+' stage='+self.test_kind)
         try:
             if self.win is None:
                 self.trace('ATL_LOAD_BEGIN'); w=Win()
@@ -464,13 +610,13 @@ class App:
                 except BaseException:
                     w.close(); raise
                 self.win=w; self.trace('ATL_INIT_OK')
-            if 2<=self.stage<=4:
-                self.trace('LOCAL_SERVER_START_BEGIN'); self.server=ThreadingHTTPServer(('127.0.0.1',0),LocalHandler); self.server.trace=self.trace; self.server.post_ok=threading.Event(); self.server.page3_ok=threading.Event(); self.base='http://127.0.0.1:%d'%self.server.server_port
+            if 2<=self.stage<=4 or self.stage==6:
+                self.trace('LOCAL_SERVER_START_BEGIN'); self.server=ThreadingHTTPServer(('127.0.0.1',0),LocalHandler); self.server.trace=self.trace; self.server.post_ok=threading.Event(); self.server.page3_ok=threading.Event(); self.server.cookie=uuid.uuid4().hex; self.server.count_lock=threading.Lock(); self.server.get_count=0; self.server.cookie_ok=False; self.base='http://127.0.0.1:%d'%self.server.server_port
                 self.thread=threading.Thread(target=self.server.serve_forever,daemon=True); self.thread.start(); self.trace('LOCAL_SERVER_READY')
-            events=self.test_kind in ('3B','4','5')
+            events=self.test_kind in ('3B','4','5','6','7')
             self.trace('EVENTS_ENABLED='+str(int(events)))
             b=self.open_browser(events)
-            if self.stage in (4,5):
+            if self.stage in (4,5,6):
                 for _ in range(POPUP_CAPACITY):
                     self.trace('POPUP_PREPARE_BEGIN')
                     child=self.open_browser(True,popup=True)
@@ -480,13 +626,18 @@ class App:
             b.navigate(start_url if self.stage==5 else ('about:blank' if self.stage==1 else self.base+'/stage%d'%self.stage))
             self.trace('STAGE_START_RETURN')
             if self.stage in (3,4): self.root.after(300,lambda token=self.test_token: self.check_post(token))
+            elif self.stage==6:
+                self.status.set('ブラウザ内のローカルGET引継ぎボタンを押してください')
             elif self.stage==5:
-                self.pdf_button.configure(state='normal'); self.status.set('通常の閲覧操作を行い、PDFが表示されるか確認してください')
+                self.pdf_button.configure(state='normal'); self.status.set('2回目の別窓GETを保留します' if self.direct else '通常の閲覧操作を行い、PDFが表示されるか確認してください')
             elif self.stage==2: self.status.set('STAGE 2: HTML OK の表示を確認してください'); self.mode_button.configure(state='normal')
             else: self.status.set('白い窓が表示されれば正常です')
         except Exception as e:
             self.trace('STAGE_ERROR type='+type(e).__name__+((' '+str(e)[:180]) if self.stage!=5 else '')); messagebox.showerror('試験エラー','初期化または起動に失敗しました。startup_diag.txt を確認してください。'); self.stop()
     def stop(self):
+        if self.direct_busy:
+            self.status.set('GET処理中は停止できません。通信終了後に停止してください'); return
+        self.direct=False; self.held=None; self.direct_failed=False; self.direct_done=False; self.direct_window=None; self.direct_expected=''; self.get_button.configure(state='disabled')
         self.test_token+=1; self.popup_pool=[]; self.pending_show=[]; self.mode_button.configure(state='disabled'); self.pdf_button.configure(state='disabled'); self.status.set('停止中')
         if self.browsers or self.server: self.trace('STOP_BEGIN')
         for b in reversed(self.browsers):
@@ -498,6 +649,7 @@ class App:
             self.server.server_close(); self.server=None; self.thread=None
         self.base=''; self.stage=0; self.origins=set(); self.url_ids={}; self.status.set('停止済み')
     def quit(self):
+        if self.direct_busy: return
         self.stop()
         if self.win: self.win.close()
         self.trace('APP_EXIT'); self.root.destroy()
