@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.9 Python-only, Windows. Local diagnostics and one authorized drawing observation.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.9_Python.py
+"""MSHTML Probe v0.10 Python-only, Windows. Local diagnostics and one authorized drawing observation.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.10_Python.py
 No C# / .NET / pywin32 / comtypes. No policy changes, no automatic PDF save.
 """
 import ctypes as C
@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-VERSION = '0.9 Python'
+VERSION = '0.10 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -77,6 +77,15 @@ def web_origin(url):
         if port==0: return None
         return (a.scheme.lower(), a.hostname.lower(), port if port is not None else (443 if a.scheme.lower()=='https' else 80))
     except (ValueError, UnicodeError): return None
+
+def origin_display(url):
+    origin=web_origin(url)
+    if not origin: return None
+    scheme,host,port=origin
+    # Do not expose paths, queries, fragments, or credentials.
+    if any(c.isspace() or c in '/?#@' for c in host): return None
+    host='['+host+']' if ':' in host else host
+    return scheme+'://'+host+(':'+str(port) if port != (443 if scheme=='https' else 80) else '')
 
 # A controlled, synthetic workload. It contains no drawing-system data.
 HTML2='<!doctype html><html><head><title>Stage2</title></head><body><h2>STAGE 2: HTML OK</h2></body></html>'
@@ -218,7 +227,8 @@ class Sink:
             app.trace(prefix+'BEFORE '+('POST_DATA_PRESENT' if has else 'NO_POST_DATA')+' '+route+' target='+target_kind)
             if app.stage==4 and route=='/post4' and has:
                 app.post_windows.add(self.b.id)
-            if not app.allowed(u): self.cancel(a,6); app.trace(prefix+'NAV_CANCELLED reason=outside_approved_origin')
+            if not app.allowed(u):
+                self.cancel(a,6); app.note_blocked(u); app.trace(prefix+'NAV_CANCELLED reason=outside_approved_origin')
         elif d in (251,273) and len(a)>1:
             u=vstr(a[4]) if d==273 and len(a)==5 else ''
             route=app.route(u)
@@ -228,7 +238,7 @@ class Sink:
             app.popup_requests+=1
             app.trace(prefix+('NEW_WINDOW3' if d==273 else 'NEW_WINDOW2')+' '+route+' request=%d remaining=%d flags=%s context=%s'%(app.popup_requests,len(app.popup_pool),flag_text,context))
             if app.stage not in (4,5) or (u and not app.allowed(u)):
-                self.cancel(a,1); app.trace(prefix+'POPUP_CANCELLED'); return
+                self.cancel(a,1); app.note_blocked(u); app.trace(prefix+'POPUP_CANCELLED'); return
             v=deref(a[0]); cancel=deref(a[1])
             if v.vt!=VT_BYREF|VT_DISPATCH or not v.v.ptr or cancel.vt!=VT_BYREF|VT_BOOL or not cancel.v.ptr:
                 self.cancel(a,1); app.trace(prefix+'POPUP_UNEXPECTED_SIGNATURE'); return
@@ -324,7 +334,7 @@ def stage4_summary(assignments, post_windows, page3_windows):
 
 class App:
     def __init__(self,root,log):
-        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False; self.popup_pool=[]; self.pending_show=[]; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.origins=set(); self.url_ids={}
+        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False; self.popup_pool=[]; self.pending_show=[]; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.origins=set(); self.url_ids={}; self.blocked_origins=[]; self.blocked_other=False
         root.title('MSHTML Probe v'+VERSION+' - 閲覧観測'); root.geometry('880x590'); root.protocol('WM_DELETE_WINDOW',self.quit)
         panel=ttk.Frame(root,padding=10); panel.pack(fill='x'); self.choice=tk.StringVar(value='1: ブラウザ生成のみ')
         ttk.Label(panel,text='ローカル試験 / 許可済み図面1件の閲覧観測').pack(anchor='w')
@@ -338,6 +348,10 @@ class App:
         ttk.Label(inputs,text='追加許可オリジン（任意）').grid(row=1,column=0,sticky='w',padx=3,pady=3)
         ttk.Entry(inputs,textvariable=self.extra).grid(row=1,column=1,sticky='ew',padx=3,pady=3)
         ttk.Label(inputs,text='例: https://approved.example  複数は空白区切り。URLはログに保存しません。').grid(row=2,column=1,sticky='w')
+        self.blocked_display=tk.StringVar(value='（未検出）')
+        ttk.Label(inputs,text='遮断された接続先（端末内のみ）').grid(row=3,column=0,sticky='w',padx=3,pady=3)
+        ttk.Entry(inputs,textvariable=self.blocked_display,state='readonly').grid(row=3,column=1,sticky='ew',padx=3,pady=3)
+        ttk.Label(inputs,text='正規の接続先か社内で確認してください。ログに保存せず、自動許可もしません。').grid(row=4,column=1,sticky='w')
         controls=ttk.Frame(root,padding=(10,0)); controls.pack(fill='x')
         self.status=tk.StringVar(value='試験を選択してください')
         ttk.Label(controls,textvariable=self.status).pack(side='left')
@@ -349,7 +363,16 @@ class App:
     def trace(self,s):
         with self.lock:
             self.log.write('[%.2fs] %s\n'%(time.monotonic()-self.start_time,s)); self.log.flush()
+    def note_blocked(self,u):
+        # Only retain sanitized origin in RAM; no Tk operations inside COM event.
+        if self.stage!=5 or not u: return
+        item=origin_display(u)
+        if item is None: self.blocked_other=True
+        elif item not in self.blocked_origins: self.blocked_origins.append(item)
     def refresh(self):
+        display='  '.join(self.blocked_origins)
+        if self.blocked_other: display+=( '  ' if display else '')+'（HTTP/HTTPS以外または不正形式）'
+        self.blocked_display.set(display or '（未検出）')
         try:
             with self.lock: raw=LOG.read_text(encoding='utf-8',errors='replace')
             if len(raw)!=self.shown: self.text.delete('1.0','end'); self.text.insert('end',raw); self.text.see('end'); self.shown=len(raw)
@@ -433,7 +456,7 @@ class App:
                     messagebox.showerror('追加許可先','追加許可先はHTTP/HTTPSのオリジンのみ指定してください。'); return
                 approved.add(extra_origin)
             if not messagebox.askyesno('図面1件の確認','社内で許可された図面と閲覧方法ですか？通常の認証・スタンプ処理を変更せずに1件だけ開きます。'): return
-        self.origins=approved; self.url_ids={}; self.stage=int(self.test_kind[0]); self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.status.set('試験中 '+self.test_kind); self.trace(('DRAWING_TEST_START' if self.stage==5 else 'LOCAL_TEST_START')+' stage='+self.test_kind)
+        self.blocked_origins=[]; self.blocked_other=False; self.origins=approved; self.url_ids={}; self.stage=int(self.test_kind[0]); self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.status.set('試験中 '+self.test_kind); self.trace(('DRAWING_TEST_START' if self.stage==5 else 'LOCAL_TEST_START')+' stage='+self.test_kind)
         try:
             if self.win is None:
                 self.trace('ATL_LOAD_BEGIN'); w=Win()
