@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""MSHTML Probe v0.7 Python-only, Windows. Local diagnostics only.
-Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.7_Python.py
+"""MSHTML Probe v0.8 Python-only, Windows. Local diagnostics only.
+Build: python -m PyInstaller --onefile --windowed MSHTMLProbe_v0.8_Python.py
 No C# / .NET / pywin32 / comtypes. No corporate URL input, no policy changes.
 """
 import ctypes as C
@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-VERSION = '0.7 Python'
+VERSION = '0.8 Python'
 BASE = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
 LOG = BASE / 'startup_diag.txt'
 P = C.c_void_p
@@ -24,6 +24,7 @@ VT_EMPTY, VT_I4, VT_BSTR, VT_DISPATCH, VT_ERROR, VT_BOOL, VT_VARIANT = 0,3,8,9,1
 VT_ARRAY, VT_BYREF = 0x2000, 0x4000
 S_OK, E_NOINTERFACE, E_NOTIMPL = 0, -2147467262, -2147467263
 DISP_E_PARAMNOTFOUND = -2147352572
+POPUP_CAPACITY = 3  # blank popup, possible separate POST target, final popup
 class GUID(C.Structure):
     _fields_ = [('raw', C.c_ubyte*16)]
     @classmethod
@@ -201,11 +202,21 @@ class Sink:
         app=self.b.app; prefix='W%d '%self.b.id
         if d==250 and len(a)==7:
             u=vstr(a[1]); post=deref(a[4]); has=bool(post.vt & VT_ARRAY)
-            app.trace(prefix+'BEFORE '+('POST_DATA_PRESENT' if has else 'NO_POST_DATA')+' '+app.route(u))
+            route=app.route(u)
+            target=vstr(a[3])
+            target_kind=target if target in ('pdfwin','page3win','_blank','_self','_top','_parent') else ('OTHER' if target else 'EMPTY')
+            app.trace(prefix+'BEFORE '+('POST_DATA_PRESENT' if has else 'NO_POST_DATA')+' '+route+' target='+target_kind)
+            if app.stage==4 and route=='/post4' and has:
+                app.post_windows.add(self.b.id)
             if not local_url(u,app.base): self.cancel(a,6); app.trace(prefix+'NAV_CANCELLED')
         elif d in (251,273) and len(a)>1:
             u=vstr(a[4]) if d==273 and len(a)==5 else ''
-            app.trace(prefix+('NEW_WINDOW3' if d==273 else 'NEW_WINDOW2')+' '+app.route(u))
+            route=app.route(u)
+            flags=deref(a[2]) if d==273 and len(a)==5 else None
+            flag_text=('0x%08X'%(flags.v.i4 & 0xffffffff)) if flags is not None and flags.vt in (3,19) else 'unknown'
+            context=app.route(vstr(a[3])) if d==273 and len(a)==5 else 'unknown'
+            app.popup_requests+=1
+            app.trace(prefix+('NEW_WINDOW3' if d==273 else 'NEW_WINDOW2')+' '+route+' request=%d remaining=%d flags=%s context=%s'%(app.popup_requests,len(app.popup_pool),flag_text,context))
             if app.stage!=4 or (u and not local_url(u,app.base)):
                 self.cancel(a,1); app.trace(prefix+'POPUP_CANCELLED'); return
             v=deref(a[0]); cancel=deref(a[1])
@@ -215,17 +226,19 @@ class Sink:
                 self.cancel(a,1); app.trace(prefix+'POPUP_ALREADY_HANDLED'); return
             # No Tk or new COM object creation inside this callback.
             if not app.popup_pool:
-                self.cancel(a,1); app.trace(prefix+'POPUP_POOL_EMPTY'); return
+                self.cancel(a,1); app.pool_exhausted=True; app.trace(prefix+'POPUP_POOL_EMPTY request=%d route=%s'%(app.popup_requests,route)); return
             child=app.popup_pool.pop(0)
             app.trace(prefix+'POPUP_ASSIGN_BEGIN child=W%d'%child.id)
             self.w.addref(child.disp)
             C.cast(v.v.ptr,C.POINTER(P))[0]=child.disp
-            app.trace(prefix+'POPUP_ATTACHED child=W%d'%child.id)
+            app.popup_assignments.append((self.b.id,child.id,route))
+            app.trace(prefix+'POPUP_ATTACHED child=W%d remaining=%d'%(child.id,len(app.popup_pool)))
             app.pending_show.append(child)
             app.trace(prefix+'POPUP_CALLBACK_RETURN child=W%d'%child.id)
         elif d in (252,259) and len(a)==2:
             app.trace(prefix+('DOC_COMPLETE' if d==259 else 'NAV_COMPLETE')+' '+app.route(vstr(a[1])))
-            if d==259 and app.route(vstr(a[1]))=='/page3': app.page3_doc=True
+            if d==259 and app.route(vstr(a[1]))=='/page3':
+                app.page3_doc=True; app.page3_windows.add(self.b.id)
             # No Tk calls or follow-up COM queries from DocumentComplete.
             # Manual DOCMODE inspection is isolated from navigation.
         elif d==271: app.trace(prefix+'NAV_ERROR')
@@ -290,9 +303,18 @@ class Browser:
         if self.top.winfo_exists(): self.top.destroy()
         self.app.trace('WINDOW_CLOSED W%d'%self.id)
 
+def stage4_summary(assignments, post_windows, page3_windows):
+    blank={child for _,child,route in assignments if route=='BLANK'}
+    if not blank or not post_windows: reuse='unknown'
+    elif post_windows==blank or post_windows.issubset(blank): reuse='yes'
+    elif post_windows.isdisjoint(blank): reuse='no'
+    else: reuse='mixed'
+    ids=lambda items: ','.join('W%d'%x for x in sorted(items)) or 'none'
+    return 'STAGE4_SUMMARY assigned=%d blank=%s post=%s page3=%s named_reuse=%s'%(len(assignments),ids(blank),ids(post_windows),ids(page3_windows),reuse)
+
 class App:
     def __init__(self,root,log):
-        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False; self.popup_pool=[]; self.pending_show=[]; self.page3_doc=False; self.page3_reported=False
+        self.root=root; self.log=log; self.lock=threading.Lock(); self.start_time=time.monotonic(); self.win=None; self.browsers=[]; self.retired=[]; self.stage=0; self.server=None; self.thread=None; self.base=''; self.shown=0; self.test_token=0; self.test_kind=''; self.post_reported=False; self.popup_pool=[]; self.pending_show=[]; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False
         root.title('MSHTML Probe v'+VERSION+' - ローカル診断'); root.geometry('810x500'); root.protocol('WM_DELETE_WINDOW',self.quit)
         panel=ttk.Frame(root,padding=10); panel.pack(fill='x'); self.choice=tk.StringVar(value='1: ブラウザ生成のみ')
         ttk.Label(panel,text='ローカル試験（社内URLは使いません）').pack(anchor='w')
@@ -334,9 +356,12 @@ class App:
             self.trace('POST_SERVER_CONFIRMED '+self.test_kind)
             self.status.set('POST受信・内容一致。画面表示を確認してください')
             if self.stage==3: self.mode_button.configure(state='normal')
-        if self.stage==4 and self.server.page3_ok.is_set() and self.page3_doc and not self.page3_reported:
+        if self.stage==4 and self.pool_exhausted and not self.page3_reported:
+            self.status.set('別窓上限に達しました。POPUPログを確認してください')
+        if self.stage==4 and self.server.post_ok.is_set() and self.server.page3_ok.is_set() and self.page3_doc and not self.page3_reported:
             self.page3_reported=True
             self.trace('STAGE4_PAGE3_CONFIRMED')
+            self.trace(stage4_summary(self.popup_assignments,self.post_windows,self.page3_windows))
             self.status.set('ステージ4：2回目の別窓読み込み完了。画面を確認してください')
         self.root.after(300,lambda: self.check_post(token))
     def manual_docmode(self):
@@ -360,7 +385,7 @@ class App:
             self.trace('BROWSER_CREATE_FAILED'); raise
         return b
     def run(self):
-        self.stop(); self.test_kind=self.choice.get().split(':',1)[0]; self.stage=int(self.test_kind[0]); self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.status.set('試験中 '+self.test_kind); self.trace('LOCAL_TEST_START stage='+self.test_kind)
+        self.stop(); self.test_kind=self.choice.get().split(':',1)[0]; self.stage=int(self.test_kind[0]); self.post_reported=False; self.page3_doc=False; self.page3_reported=False; self.popup_requests=0; self.popup_assignments=[]; self.post_windows=set(); self.page3_windows=set(); self.pool_exhausted=False; self.status.set('試験中 '+self.test_kind); self.trace('LOCAL_TEST_START stage='+self.test_kind)
         try:
             if self.win is None:
                 self.trace('ATL_LOAD_BEGIN'); w=Win()
@@ -375,12 +400,12 @@ class App:
             self.trace('EVENTS_ENABLED='+str(int(events)))
             b=self.open_browser(events)
             if self.stage==4:
-                for _ in range(2):
+                for _ in range(POPUP_CAPACITY):
                     self.trace('POPUP_PREPARE_BEGIN')
                     child=self.open_browser(True,popup=True)
                     self.popup_pool.append(child)
                     self.trace('POPUP_PREPARE_OK W%d'%child.id)
-                self.trace('POPUP_POOL_READY count=2')
+                self.trace('POPUP_POOL_READY count=%d'%len(self.popup_pool))
             b.navigate('about:blank' if self.stage==1 else self.base+'/stage%d'%self.stage)
             self.trace('STAGE_START_RETURN')
             if self.stage in (3,4): self.root.after(300,lambda token=self.test_token: self.check_post(token))
