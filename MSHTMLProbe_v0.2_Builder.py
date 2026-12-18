@@ -1,0 +1,331 @@
+"""Build MSHTML Probe v0.2 from this single Python file on Windows.
+Uses the installed .NET Framework C# compiler. No ZIP or PyInstaller needed.
+The generated EXE is a visible observation tool, not a PDF downloader.
+"""
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from tempfile import TemporaryDirectory
+
+# Original MSHTML Probe v0.2 C# source, unchanged.
+SOURCE = (
+    '\ufeff// MSHTML Probe v0.2 -- observation only; .NET Framework 4.x, Windows, STA.\n'
+    '// No cookie/header/body capture, no policy changes, no programmatic PDF saving.\n'
+    'using System;\n'
+    'using System.Collections.Generic;\n'
+    'using System.Drawing;\n'
+    'using System.IO;\n'
+    'using System.Runtime.InteropServices;\n'
+    'using System.Text;\n'
+    'using System.Windows.Forms;\n'
+    'using System.Diagnostics;\n'
+    'using System.Net;\n'
+    'using System.Net.Sockets;\n'
+    'using System.Threading;\n'
+    '\n'
+    'namespace ResearchProbe {\n'
+    '    public sealed class AnonymousIds {\n'
+    '        readonly Dictionary<string,int> hosts = new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);\n'
+    '        readonly Dictionary<string,int> urls = new Dictionary<string,int>(StringComparer.Ordinal);\n'
+    '        static int Id(Dictionary<string,int> d, string key) { int n; if (!d.TryGetValue(key,out n)) { n=d.Count+1; d.Add(key,n); } return n; }\n'
+    '        public static bool HttpUri(string raw, out Uri u) {\n'
+    '            return Uri.TryCreate(raw,UriKind.Absolute,out u) && (u.Scheme=="http" || u.Scheme=="https") && u.Host.Length>0 && u.UserInfo.Length==0;\n'
+    '        }\n'
+    '        public string Describe(string raw) {\n'
+    '            if (String.IsNullOrEmpty(raw) || raw.Equals("about:blank",StringComparison.OrdinalIgnoreCase)) return "BLANK";\n'
+    '            Uri u;\n'
+    '            if (!Uri.TryCreate(raw,UriKind.Absolute,out u)) return "OTHER_SCHEME";\n'
+    '            if (u.Scheme!="http" && u.Scheme!="https" && u.Scheme!="file") return "OTHER_SCHEME_"+u.Scheme.ToUpperInvariant();\n'
+    '            if ((u.Scheme=="http" || u.Scheme=="https") && (u.Host.Length==0 || u.UserInfo.Length>0)) return "OTHER_SCHEME";\n'
+    "            string[] segs=u.AbsolutePath.Split(new char[]{'/'},StringSplitOptions.RemoveEmptyEntries);\n"
+    '            string ext="";\n'
+    '            if (segs.Length>0) { int dot=segs[segs.Length-1].LastIndexOf(\'.\'); if (dot>=0) { string cand=segs[segs.Length-1].Substring(dot+1).ToLowerInvariant(); if (cand=="pdf"||cand=="html"||cand=="htm"||cand=="aspx"||cand=="asp"||cand=="jsp"||cand=="php"||cand=="cgi"||cand=="do"||cand=="ashx") ext="."+cand; } }\n'
+    "            int parms=0; if (u.Query.Length>1) parms=u.Query.Substring(1).Split('&').Length;\n"
+    '            string host=u.Scheme=="file" ? "FILE" : String.Format("H{0:000}",Id(hosts,u.GetLeftPart(UriPartial.Authority)));\n'
+    '            return String.Format("{0} {1}/U{2:000} seg={3} ext={4} params={5}",u.Scheme,host,Id(urls,raw),segs.Length,ext.Length>0?ext:"-",parms);\n'
+    '        }\n'
+    '    }\n'
+    '    public sealed class Browser : WebBrowser { public object Ax { get { return ActiveXInstance; } } }\n'
+    '    public sealed class BrowserWindow : Form {\n'
+    '        static readonly Guid Events = new Guid("34A715A0-6587-11D0-924A-0020AFC7AC4D");\n'
+    '        [ComVisible(true)] public delegate void Before([MarshalAs(UnmanagedType.IDispatch)] object disp, ref object url, ref object flags, ref object target, ref object post, ref object headers, [MarshalAs(UnmanagedType.VariantBool)] ref bool cancel);\n'
+    '        [ComVisible(true)] public delegate void Navigate([MarshalAs(UnmanagedType.IDispatch)] object disp, ref object url);\n'
+    '        [ComVisible(true)] public delegate void New2([MarshalAs(UnmanagedType.IDispatch)] ref object disp, [MarshalAs(UnmanagedType.VariantBool)] ref bool cancel);\n'
+    '        [ComVisible(true)] public delegate void New3([MarshalAs(UnmanagedType.IDispatch)] ref object disp, [MarshalAs(UnmanagedType.VariantBool)] ref bool cancel, uint flags, [MarshalAs(UnmanagedType.BStr)] string context, [MarshalAs(UnmanagedType.BStr)] string url);\n'
+    '        [ComVisible(true)] public delegate void Closing([MarshalAs(UnmanagedType.VariantBool)] bool child, [MarshalAs(UnmanagedType.VariantBool)] ref bool cancel);\n'
+    '        [ComVisible(true)] public delegate void Download([MarshalAs(UnmanagedType.VariantBool)] bool active, [MarshalAs(UnmanagedType.VariantBool)] ref bool cancel);\n'
+    '        [ComVisible(true)] public delegate void NoArgs();\n'
+    '        [ComVisible(true)] public delegate void NavError([MarshalAs(UnmanagedType.IDispatch)] object disp, ref object url, ref object frame, ref object status, [MarshalAs(UnmanagedType.VariantBool)] ref bool cancel);\n'
+    '        readonly MainForm main;\n'
+    '        public readonly int Id;\n'
+    '        public readonly Browser View = new Browser();\n'
+    '        object ax;\n'
+    '        readonly List<KeyValuePair<int,Delegate>> subscriptions = new List<KeyValuePair<int,Delegate>>();\n'
+    '        bool closing;\n'
+    '        public BrowserWindow(MainForm owner,int id) {\n'
+    '            main=owner; Id=id; Text="MSHTML Probe - W"+id; Width=900; Height=700;\n'
+    '            View.Dock=DockStyle.Fill; View.ScriptErrorsSuppressed=true;\n'
+    '            View.IsWebBrowserContextMenuEnabled=true;\n'
+    '            Controls.Add(View);\n'
+    '            FormClosed += delegate { main.ClosedWindow(this); };\n'
+    '        }\n'
+    '        public object Dispatch { get { return ax; } }\n'
+    '        void Attach(int id,Delegate d) { ComEventsHelper.Combine(ax,Events,id,d); subscriptions.Add(new KeyValuePair<int,Delegate>(id,d)); }\n'
+    '        public void Connect() {\n'
+    '            ax=View.Ax;\n'
+    '            if (ax==null) throw new InvalidOperationException();\n'
+    '            Attach(250,new Before(OnBefore));\n'
+    '            Attach(251,new New2(OnNew2));\n'
+    '            Attach(273,new New3(OnNew3));\n'
+    '            Attach(252,new Navigate(OnNavigate));\n'
+    '            Attach(259,new Navigate(OnDocument));\n'
+    '            Attach(263,new Closing(OnClosing));\n'
+    '            Attach(270,new Download(OnDownload));\n'
+    '            Attach(271,new NavError(OnError));\n'
+    '            Attach(106,new NoArgs(delegate { main.Log(Id,"DOWNLOAD_BEGIN"); }));\n'
+    '            Attach(104,new NoArgs(delegate { main.Log(Id,"DOWNLOAD_COMPLETE"); }));\n'
+    '            main.Log(Id,"EVENT_SINK_READY");\n'
+    '        }\n'
+    '        static string Str(object o) { return o as string ?? ""; }\n'
+    '        static string TargetCat(string t) { if(t.Length==0) return "none"; string l=t.ToLowerInvariant(); return (l=="_blank"||l=="_self"||l=="_parent"||l=="_top")?l:"named"; }\n'
+    '        bool Top(object disp) {\n'
+    '            IntPtr a=IntPtr.Zero,b=IntPtr.Zero;\n'
+    '            try { if (disp==null || ax==null) return false; a=Marshal.GetIUnknownForObject(disp); b=Marshal.GetIUnknownForObject(ax); return a==b; }\n'
+    '            catch { return false; }\n'
+    '            finally { if(a!=IntPtr.Zero) Marshal.Release(a); if(b!=IntPtr.Zero) Marshal.Release(b); }\n'
+    '        }\n'
+    '        void OnBefore(object disp,ref object url,ref object flags,ref object target,ref object post,ref object headers,ref bool cancel) {\n'
+    '            if(cancel) { main.Log(Id,"BEFORE already_cancelled=1"); return; }\n'
+    '            try {\n'
+    '                string raw=Str(url); Array data=post as Array;\n'
+    '                string method=data==null?(post==null || post==DBNull.Value || post==System.Reflection.Missing.Value?"NO_POST_DATA":"UNKNOWN_POST_DATA"):(data.Length>0?"POST_DATA_PRESENT":"EMPTY_POST_DATA");\n'
+    '                main.Log(Id,"BEFORE top="+(Top(disp)?1:0)+" "+method+" navflags="+(flags is int?(int)flags:-1)+" target="+TargetCat(Str(target))+" "+main.Ids.Describe(raw));\n'
+    '                if (!main.Allow(raw)) { cancel=true; main.Log(Id,"NAV_CANCELLED"); }\n'
+    '            } catch { cancel=true; main.Log(Id,"BEFORE_ERROR"); }\n'
+    '        }\n'
+    '        void OnNew2(ref object disp,ref bool cancel) { Popup(ref disp,ref cancel,"NEW_WINDOW2","",0,""); }\n'
+    '        void OnNew3(ref object disp,ref bool cancel,uint flags,string context,string url) { Popup(ref disp,ref cancel,"NEW_WINDOW3",url,flags,context); }\n'
+    '        void Popup(ref object disp,ref bool cancel,string kind,string url,uint flags,string context) {\n'
+    '            try {\n'
+    '                main.Log(Id,kind+" flags="+flags+" context="+TargetCat(context??"")+" "+main.Ids.Describe(url));\n'
+    '                if(cancel) { main.Log(Id,"POPUP_ALREADY_CANCELLED"); return; }\n'
+    '                if(disp!=null) { bool owned=main.OwnsDispatch(disp); main.Log(Id,"POPUP_DISPATCH_ALREADY_SET owned="+(owned?1:0)); if(!owned) cancel=true; return; }\n'
+    '                if(!main.AllowPopup(url)) { cancel=true; main.Log(Id,"POPUP_CANCELLED"); return; }\n'
+    '                BrowserWindow child=main.OpenWindow();\n'
+    '                if(child==null) { cancel=true; return; }\n'
+    '                // Return the non-navigated WebBrowser instance; let MSHTML perform original navigation.\n'
+    '                disp=child.Dispatch; cancel=false;\n'
+    '                main.Log(Id,"POPUP_ATTACHED child=W"+child.Id);\n'
+    '            } catch { cancel=true; main.Log(Id,"POPUP_ERROR"); }\n'
+    '        }\n'
+    '        void OnNavigate(object disp,ref object url) { main.Log(Id,"NAV_COMPLETE top="+(Top(disp)?1:0)+" "+main.Ids.Describe(Str(url))); }\n'
+    '        void OnDocument(object disp,ref object url) {\n'
+    '            bool top=Top(disp);\n'
+    '            main.Log(Id,"DOC_COMPLETE top="+(top?1:0)+" "+main.Ids.Describe(Str(url)));\n'
+    '            if (!top) return;\n'
+    '            try {\n'
+    '                HtmlDocument doc=View.Document;\n'
+    '                if(doc==null) { main.Log(Id,"DOM unavailable"); return; }\n'
+    '                main.Log(Id,String.Format("DOM forms={0} scripts={1} frames={2} objects={3} embeds={4}",doc.Forms.Count,doc.GetElementsByTagName("script").Count,doc.GetElementsByTagName("iframe").Count+doc.GetElementsByTagName("frame").Count,doc.GetElementsByTagName("object").Count,doc.GetElementsByTagName("embed").Count));\n'
+    '                try { object dom=doc.DomDocument; System.Type t=dom.GetType();\n'
+    '                    object dm=t.InvokeMember("documentMode",System.Reflection.BindingFlags.GetProperty,null,dom,null);\n'
+    '                    object cm=t.InvokeMember("compatMode",System.Reflection.BindingFlags.GetProperty,null,dom,null);\n'
+    '                    object rs=t.InvokeMember("readyState",System.Reflection.BindingFlags.GetProperty,null,dom,null);\n'
+    '                    main.Log(Id,"DOCMODE documentMode="+dm+" compatMode="+cm+" readyState="+rs);\n'
+    '                } catch { main.Log(Id,"DOCMODE unavailable"); }\n'
+    '            } catch { main.Log(Id,"DOM unavailable"); }\n'
+    '        }\n'
+    '        void OnClosing(bool child,ref bool cancel) {\n'
+    '            cancel=true; main.Log(Id,"WINDOW_CLOSE_REQUEST child="+(child?1:0));\n'
+    '            if(!closing) { closing=true; try { BeginInvoke((MethodInvoker)delegate { Close(); }); } catch { main.Log(Id,"CLOSE_DEFER_FAILED"); } }\n'
+    '        }\n'
+    '        void OnDownload(bool active,ref bool cancel) { main.Log(Id,"FILE_DOWNLOAD active_document="+(active?1:0)+" cancelled="+(cancel?1:0)); /* native prompt/policy unchanged */ }\n'
+    '        void OnError(object disp,ref object url,ref object frame,ref object status,ref bool cancel) {\n'
+    '            int n=0; try { n=Convert.ToInt32(status); } catch { }\n'
+    '            main.Log(Id,"NAV_ERROR status="+n+" "+main.Ids.Describe(Str(url)));\n'
+    '        }\n'
+    '        protected override void OnFormClosing(FormClosingEventArgs e) {\n'
+    '            closing=true;\n'
+    '            if(ax!=null) { foreach(var s in subscriptions) try { ComEventsHelper.Remove(ax,Events,s.Key,s.Value); } catch { } subscriptions.Clear(); ax=null; }\n'
+    '            base.OnFormClosing(e);\n'
+    '        }\n'
+    '    }\n'
+    '    public sealed class MainForm : Form {\n'
+    '        readonly TextBox input=new TextBox(), log=new TextBox();\n'
+    '        readonly Button start=new Button(), stop=new Button();\n'
+    '        readonly List<BrowserWindow> windows=new List<BrowserWindow>();\n'
+    '        readonly HashSet<string> approved=new HashSet<string>(StringComparer.OrdinalIgnoreCase);\n'
+    '        readonly Stopwatch clock=new Stopwatch();\n'
+    '        int sequence, navigations; bool running, stopping, localTest, logTruncated;\n'
+    '        TcpListener localServer; int popupFeatureResult=-999;\n'
+    '        [DllImport("urlmon.dll")] static extern int CoInternetSetFeatureEnabled(int feature,int flags,bool enable);\n'
+    '        readonly CheckBox logOnlyOrigin=new CheckBox {Text="接続先は確認せず記録のみ（通常遷移を止めない）",AutoSize=true,Checked=true};\n'
+    '        public AnonymousIds Ids { get; private set; }\n'
+    '        public MainForm() {\n'
+    '            Ids=new AnonymousIds(); try{popupFeatureResult=CoInternetSetFeatureEnabled(5,2,false);}catch{popupFeatureResult=-998;} Text="MSHTML Probe v0.2 - 遷移観測"; Width=850; Height=560;\n'
+    '            var panel=new FlowLayoutPanel { Dock=DockStyle.Top,Height=140,Padding=new Padding(8),WrapContents=true };\n'
+    '            panel.Controls.Add(new Label { Text="元の図面URL",AutoSize=true,Margin=new Padding(3,8,3,3) });\n'
+    '            input.Width=510; input.UseSystemPasswordChar=true; panel.Controls.Add(input);\n'
+    '            var reveal=new CheckBox { Text="URL表示",AutoSize=true }; reveal.CheckedChanged+=delegate {input.UseSystemPasswordChar=!reveal.Checked;}; panel.Controls.Add(reveal);\n'
+    '            start.Text="1件観測開始"; start.AutoSize=true; start.Click+=delegate {StartRun();}; panel.Controls.Add(start);\n'
+    '            stop.Text="停止・全観測窓を閉じる"; stop.AutoSize=true; stop.Enabled=false; stop.Click+=delegate {StopRun();}; panel.Controls.Add(stop);\n'
+    '            var mark=new Button {Text="PDF表示を目視確認",AutoSize=true}; mark.Click+=delegate {if(running) Log(0,"USER_MARK_PDF_VISIBLE");}; panel.Controls.Add(mark);\n'
+    '            var copy=new Button {Text="匿名ログコピー",AutoSize=true}; copy.Click+=delegate {try {if(log.TextLength>0) Clipboard.SetText(log.Text);}catch{MessageBox.Show("コピー失敗");}}; panel.Controls.Add(copy);\n'
+    '            var save=new Button {Text="匿名ログ保存",AutoSize=true}; save.Click+=delegate {using(var d=new SaveFileDialog {Filter="テキスト|*.txt",FileName="mshtml_probe.txt"}) if(d.ShowDialog(this)==DialogResult.OK) try{File.WriteAllText(d.FileName,log.Text,new UTF8Encoding(true));}catch{MessageBox.Show("保存失敗");}}; panel.Controls.Add(save);\n'
+    '            var local=new Button {Text="ローカル自己試験",AutoSize=true}; local.Click+=delegate {StartLocalTest();}; panel.Controls.Add(local);\n'
+    '            panel.Controls.Add(logOnlyOrigin);\n'
+    '            log.Multiline=true;log.ReadOnly=true;log.ScrollBars=ScrollBars.Both;log.WordWrap=false;log.Dock=DockStyle.Fill;log.Font=new Font(FontFamily.GenericMonospace,10);\n'
+    '            Controls.Add(log); Controls.Add(panel);\n'
+    '            FormClosing+=delegate {StopRun();};\n'
+    '        }\n'
+    '        public void Log(int id,string msg) {\n'
+    '            if(IsDisposed) return;\n'
+    '            if(log.TextLength>400000) { if(!logTruncated) {logTruncated=true; log.AppendText("[LOG_TRUNCATED]\\r\\n");} return; }\n'
+    '            log.AppendText(String.Format(System.Globalization.CultureInfo.InvariantCulture,"[{0:F2}s] W{1:00} {2}\\r\\n",clock.Elapsed.TotalSeconds,id,msg));\n'
+    '        }\n'
+    '        void StartRun() {\n'
+    '            if(running) return;\n'
+    '            Uri u; if(!AnonymousIds.HttpUri(input.Text.Trim(),out u)) {MessageBox.Show("正規のHTTP/HTTPS元URLを入力してください。",Text);return;}\n'
+    '            if(MessageBox.Show(this,"社内規則で許可された図面1件の観測です。通常の認証・スタンプ処理を維持し、未知の接続先は確認します。開始しますか？",Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes) return;\n'
+    '            log.Clear(); Ids=new AnonymousIds();approved.Clear();approved.Add(u.GetLeftPart(UriPartial.Authority)); sequence=0;navigations=0;localTest=false;logTruncated=false;clock.Restart();running=true;start.Enabled=false;stop.Enabled=true;input.Clear();\n'
+    '            Log(0,"START bitness="+(Environment.Is64BitProcess?64:32)+" popup_mgmt_disable_hresult="+popupFeatureResult);\n'
+    '            try {var w=OpenWindow(); if(w==null) throw new InvalidOperationException(); w.View.Navigate(u); }\n'
+    '            catch(Exception ex) {Log(0,"START_FAILED hresult="+ex.HResult); StopRun();}\n'
+    '        }\n'
+    '        void StartLocalTest() {\n'
+    '            if(running) return;\n'
+    '            try {\n'
+    '                localServer=new TcpListener(IPAddress.Loopback,0); localServer.Start();\n'
+    '                int port=((IPEndPoint)localServer.LocalEndpoint).Port;\n'
+    '                Thread th=new Thread(LocalServerLoop); th.IsBackground=true; th.Start();\n'
+    '                log.Clear(); Ids=new AnonymousIds();approved.Clear();sequence=0;navigations=0;localTest=true;logTruncated=false;clock.Restart();running=true;start.Enabled=false;stop.Enabled=true;\n'
+    '                Log(0,"LOCAL_TEST_START bitness="+(Environment.Is64BitProcess?64:32)+" popup_mgmt_disable_hresult="+popupFeatureResult);\n'
+    '                var w=OpenWindow(); if(w==null) throw new InvalidOperationException();\n'
+    '                w.View.Navigate(new Uri("http://127.0.0.1:"+port+"/start.html"));\n'
+    '            } catch(Exception ex) {Log(0,"LOCAL_TEST_FAILED hresult="+ex.HResult); StopRun();}\n'
+    '        }\n'
+    '        void LocalServerLoop() {\n'
+    '            var pages=new Dictionary<string,string>();\n'
+    '            pages["/start.html"]="<html><head><title>start</title><script>window.onload=function(){document.getElementById(\'t\').value=\'filled-by-js\';window.open(\'\',\'pdfwin\');var f=document.getElementById(\'f\');f.target=\'pdfwin\';f.submit();};</script></head><body><form id=\'f\' method=\'post\' action=\'page2.html\'><input type=\'hidden\' name=\'h\' value=\'1\'><input type=\'text\' name=\'t\' id=\'t\' value=\'\'><input type=\'submit\' name=\'go\' value=\'go\'></form></body></html>";\n'
+    '            pages["/page2.html"]="<html><head><title>page2</title><script>window.onload=function(){window.open(\'page3.html\',\'_blank\');};</script></head><body>page2</body></html>";\n'
+    '            pages["/page3.html"]="<html><head><title>page3</title></head><body>PDFの代わり page3</body></html>";\n'
+    '            try {\n'
+    '                while(localServer!=null) {\n'
+    '                    using(TcpClient client=localServer.AcceptTcpClient())\n'
+    '                    using(NetworkStream stream=client.GetStream()) {\n'
+    '                        var buf=new List<byte>(); var one=new byte[1]; int matched=0;\n'
+    '                        while(matched<4) { int n=stream.Read(one,0,1); if(n==0) break; buf.Add(one[0]);\n'
+    '                            if(one[0]==(byte)"\\r\\n\\r\\n"[matched]) matched++; else matched=(one[0]==13?1:0); }\n'
+    '                        string head=Encoding.ASCII.GetString(buf.ToArray());\n'
+    '                        string[] parts=head.Split(\' \'); string path=parts.Length>1?parts[1]:"/";\n'
+    "                        int q=path.IndexOf('?'); if(q>=0) path=path.Substring(0,q);\n"
+    '                        int len=0; foreach(string line in head.Split(new string[]{"\\r\\n"},StringSplitOptions.None)) if(line.StartsWith("Content-Length:",StringComparison.OrdinalIgnoreCase)) int.TryParse(line.Substring(15).Trim(),out len);\n'
+    '                        var body=new byte[Math.Max(len,0)]; int got=0; while(got<len) { int n=stream.Read(body,got,len-got); if(n==0) break; got+=n; }\n'
+    '                        string html; if(!pages.TryGetValue(path,out html)) html="<html><body>not found</body></html>";\n'
+    '                        byte[] payload=Encoding.UTF8.GetBytes(html);\n'
+    '                        byte[] header=Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=utf-8\\r\\nContent-Length: "+payload.Length+"\\r\\nConnection: close\\r\\n\\r\\n");\n'
+    '                        stream.Write(header,0,header.Length); stream.Write(payload,0,payload.Length);\n'
+    '                    }\n'
+    '                }\n'
+    '            } catch { }\n'
+    '        }\n'
+    '        public bool AllowPopup(string raw) { return running && (String.IsNullOrEmpty(raw) || raw.Equals("about:blank",StringComparison.OrdinalIgnoreCase) || CheckOrigin(raw)); }\n'
+    '        bool IsScriptOrAbout(string raw) { return raw.StartsWith("javascript:",StringComparison.OrdinalIgnoreCase) || raw.StartsWith("about:",StringComparison.OrdinalIgnoreCase); }\n'
+    '        bool CheckOrigin(string raw) {\n'
+    '            if(IsScriptOrAbout(raw)) {Log(0,"SCRIPT_OR_ABOUT_NAV_ALLOWED"); return true;}\n'
+    '            Uri u;\n'
+    '            if(localTest && Uri.TryCreate(raw,UriKind.Absolute,out u) && u.Scheme=="file") return true;\n'
+    '            if(!AnonymousIds.HttpUri(raw,out u)) {Log(0,"NON_HTTP_BLOCKED"); return false;}\n'
+    '            string origin=u.GetLeftPart(UriPartial.Authority);\n'
+    '            if(approved.Contains(origin)) return true;\n'
+    '            if(logOnlyOrigin.Checked) {approved.Add(origin);Log(0,"ORIGIN_SEEN_LOG_ONLY");return true;}\n'
+    '            // Actual origin is displayed locally only, not written to log. Applies to navigation, not subresources.\n'
+    '            var result=MessageBox.Show(this,"新しい接続先（社内画面のみ）:\\n"+origin+"\\n正規の認証・閲覧先と確認できる場合のみ許可してください。",Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning);\n'
+    '            if(result!=DialogResult.Yes) {Log(0,"ORIGIN_DENIED");return false;}\n'
+    '            approved.Add(origin);Log(0,"ORIGIN_APPROVED");return true;\n'
+    '        }\n'
+    '        public bool Allow(string raw) {\n'
+    '            if(!running || stopping) return false;\n'
+    '            if(++navigations>80) {Log(0,"NAV_LIMIT");return false;}\n'
+    '            return raw.Equals("about:blank",StringComparison.OrdinalIgnoreCase) || CheckOrigin(raw);\n'
+    '        }\n'
+    '        public bool OwnsDispatch(object disp) {\n'
+    '            IntPtr a=IntPtr.Zero;\n'
+    '            try { a=Marshal.GetIUnknownForObject(disp);\n'
+    '                foreach(var w in windows) { if(w.Dispatch==null) continue; IntPtr b=Marshal.GetIUnknownForObject(w.Dispatch); bool same=(a==b); Marshal.Release(b); if(same) return true; }\n'
+    '                return false;\n'
+    '            } catch { return false; }\n'
+    '            finally { if(a!=IntPtr.Zero) Marshal.Release(a); }\n'
+    '        }\n'
+    '        public BrowserWindow OpenWindow() {\n'
+    '            if(!running || stopping || sequence>=7) {Log(0,"WINDOW_LIMIT_OR_STOP");return null;}\n'
+    '            var w=new BrowserWindow(this,++sequence); windows.Add(w);\n'
+    '            try {w.Show();w.Connect();Log(w.Id,"WINDOW_CREATED");return w;}\n'
+    '            catch(Exception ex) {Log(w.Id,"EVENT_SINK_FAILED hresult="+ex.HResult);w.Close();return null;}\n'
+    '        }\n'
+    '        public void ClosedWindow(BrowserWindow w) {windows.Remove(w);Log(w.Id,"WINDOW_CLOSED"); if(windows.Count==0 && !stopping) {running=false;start.Enabled=true;stop.Enabled=false;Log(0,"ALL_WINDOWS_CLOSED");}}\n'
+    '        void StopRun() {if(stopping) return;stopping=true;running=false; try{if(localServer!=null)localServer.Stop();}catch{} localServer=null; foreach(var w in windows.ToArray()) try{w.View.Stop();w.Close();}catch{} windows.Clear();start.Enabled=true;stop.Enabled=false;stopping=false;Log(0,"STOP");}\n'
+    '    }\n'
+    '    public static class Program {\n'
+    '        [STAThread] public static int Main(string[] args) {\n'
+    '            if(args.Length==1 && args[0]=="--self-test") {\n'
+    '                var a=new AnonymousIds(); string one=a.Describe("https://secret.invalid/private?token=SECRET"), two=a.Describe("https://secret.invalid/other.pdf"), three=a.Describe("about:blank");\n'
+    '                return one=="https H001/U001 seg=1 ext=- params=1" && two=="https H001/U002 seg=1 ext=.pdf params=0" && three=="BLANK" && a.Describe("https://secret.invalid/private?token=SECRET")==one && a.Describe("file:///C:/SECRET").StartsWith("file FILE/U") && a.Describe("https://user:pass@secret.invalid/")=="OTHER_SCHEME" && a.Describe("javascript:alert(1)")=="OTHER_SCHEME_JAVASCRIPT" ? 0:1;\n'
+    '            }\n'
+    '            Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);Application.Run(new MainForm());return 0;\n'
+    '        }\n'
+    '    }\n'
+    '}\n'
+)
+
+
+def compiler_candidates(windir, arch):
+    base = Path(windir) / 'Microsoft.NET'
+    order = ('Framework64', 'Framework') if arch == 'x64' else ('Framework', 'Framework64')
+    return [base / framework / 'v4.0.30319' / 'csc.exe' for framework in order]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--arch', choices=('x86', 'x64'), default='x86')
+    args = ap.parse_args()
+    if os.name != 'nt':
+        print('Windows build only.'); return 2
+    here = Path(__file__).resolve().parent
+    compiler = next((p for p in compiler_candidates(os.environ.get('WINDIR', r'C:\Windows'), args.arch) if p.is_file()), None)
+    if compiler is None:
+        print('.NET Framework csc.exe not found. Ask your administrator for an approved build environment.'); return 2
+    out = here / ('MSHTMLProbe_v0.2_' + args.arch + '.exe')
+    if out.exists():
+        print('Already exists:', out)
+        return 2
+    try:
+        with TemporaryDirectory(prefix='mshtml_build_', dir=here) as tmp:
+            stage = Path(tmp)
+            source = stage / 'MSHTMLProbe.cs'
+            source.write_bytes(SOURCE.encode('utf-8'))
+            pending = stage / out.name
+            cmd = [str(compiler), '/nologo', '/target:winexe',
+                   '/platform:' + args.arch, '/codepage:65001', '/optimize+',
+                   '/out:' + str(pending), '/r:System.dll', '/r:System.Core.dll',
+                   '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', str(source)]
+            result = subprocess.run(cmd, cwd=stage)
+            if result.returncode:
+                return result.returncode
+            result = subprocess.run([str(pending), '--self-test'], cwd=stage)
+            print('Anonymizer self-test exit:', result.returncode)
+            if result.returncode:
+                return result.returncode
+            pending.rename(out)  # On Windows, fails rather than replacing an existing file.
+    except OSError as exc:
+        print('Build failed:', exc)
+        return 2
+    print('Built:', out)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
